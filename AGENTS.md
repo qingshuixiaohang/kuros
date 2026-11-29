@@ -35,3 +35,17 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 7. 改动聚焦已授权结果；保留必要的安全检查、失败语义和测试。范围外的整理另记任务；测试更新应解释原断言为何变化。
 
 这些准则指导实现与审查，不是文件访问或命令执行的安全沙箱。
+
+## Agent skills
+
+### Issue tracker
+
+项目使用 GitHub Issues 跟踪需求、问题与决策；准备、验证和派发约定见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+分诊状态使用仓库现有标签；角色映射见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+项目使用单套领域文档；术语和架构决策的读取约定见 `docs/agents/domain.md`。
