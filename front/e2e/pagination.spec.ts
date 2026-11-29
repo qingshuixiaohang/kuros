@@ -14,8 +14,8 @@ function comments(count: number) {
 }
 
 async function mockCommentPages(page: Page) {
-  await mockPostDetail(page);
   const all = comments(25);
+  await mockPostDetail(page, () => all.length);
   await page.route(`**/api/v1/posts/${DETAIL_POST_ID}/comments?*`, (route) => {
     const url = new URL(route.request().url());
     const pageNumber = Number(url.searchParams.get("page"));
@@ -36,6 +36,7 @@ test("评论首屏 20 条可追加剩余 5 条且排序切换不串页", async (
   await page.goto(`/guides/${DETAIL_POST_ID}`);
   const section = page.getByRole("region", { name: "评论区" });
 
+  await expect(section.getByRole("button", { name: "全部评论25" })).toBeVisible();
   await expect(section.locator(".comment-item")).toHaveCount(20);
   await section.getByRole("button", { name: "加载更多评论" }).click();
   await expect(section.locator(".comment-item")).toHaveCount(25);
@@ -52,13 +53,12 @@ test("评论首屏 20 条可追加剩余 5 条且排序切换不串页", async (
 });
 
 test("零评论显示明确空态而不是空白列表", async ({ page }) => {
-  await mockPostDetail(page);
-  await page.route(`**/api/v1/posts/${DETAIL_POST_ID}/comments?*`, (route) =>
-    route.fulfill({ json: { data: [], meta: { page: 1, pageSize: 20, totalItems: 0, totalPages: 0 } } }),
-  );
+  await mockPostDetail(page, () => 0);
   await page.goto(`/guides/${DETAIL_POST_ID}`);
 
-  await expect(page.getByRole("region", { name: "评论区" }).getByText("还没有评论，来抢沙发吧。")).toBeVisible();
+  const section = page.getByRole("region", { name: "评论区" });
+  await expect(section.getByRole("button", { name: "全部评论0" })).toBeVisible();
+  await expect(section.getByText("还没有评论，来抢沙发吧。")).toBeVisible();
 });
 
 test("举报超过 50 条可访问后续页并显示目标摘要与链接", async ({ page }) => {

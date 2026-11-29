@@ -90,32 +90,34 @@ public class CommunityCommentService {
         }
         // split-07：不再校验作者在本库存在（用户表已迁出）——
         // 能通过会话鉴权即为 kuros-user 认定的登录用户，无需本库二次确认
+        Map<String, UserBriefDto> authors = userDirectory.findAuthors(List.of(authorId));
+        // Lock the post before inserting: the comment foreign key also locks this row in MySQL.
+        lockPostForCommentWrite(postId, true);
         LocalDateTime now = LocalDateTime.now();
         CommunityComment comment = commentRepository.save(new CommunityComment(
                 UUID.randomUUID().toString(), postId, authorId, parentId, content, now
         ));
+        postRepository.incrementCommentCount(postId);
         // 延迟到提交后（审计 H1）：回滚时评论并未入库，缓存却已被清，
         // 读路径 miss 后回源 DB 再回填——白花一次跨节点失效广播。
         CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
-        return toResponse(comment, userDirectory.findAuthors(List.of(authorId)));
+        return toResponse(comment, authors);
     }
 
     // 评论删除后驱逐帖子详情两级缓存（切片 #13：同 create，从 @CacheEvict 迁为 twoLevelCache.evict 以覆盖 L2）
     // 驱逐同样延迟到提交后（审计 H1）：回滚时评论并未删除，缓存却已被清。
     @Transactional
-    public void delete(String postId, String commentId, String authorId) {
+    public void delete(String postId, String commentId, String userId) {
         CommunityComment comment = commentRepository.findById(commentId)
                 .orElseThrow(() -> new ResourceNotFoundException("COMMENT_NOT_FOUND", "评论不存在"));
         if (!postId.equals(comment.getPostId())) {
             throw new ResourceNotFoundException("COMMENT_NOT_FOUND", "评论不存在");
         }
-        if (!authorId.equals(comment.getAuthorId())) {
-            throw new ForbiddenException("只能删除自己的评论");
+        if (!userId.equals(ensurePublishedPost(postId).getAuthorId())) {
+            throw new ForbiddenException("只有帖主可以删除该帖下的评论");
         }
-        if (comment.getStatus() == CommentStatus.NORMAL) {
-            comment.delete(LocalDateTime.now());
-        }
-        CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
+        lockPostForCommentWrite(postId, true);
+        deleteAndUpdateCount(comment);
     }
 
     @Transactional(readOnly = true)
@@ -128,11 +130,23 @@ public class CommunityCommentService {
     @Transactional
     public void deleteForModeration(String commentId) {
         commentRepository.findById(commentId).ifPresent(comment -> {
-            if (comment.getStatus() == CommentStatus.NORMAL) {
-                comment.delete(LocalDateTime.now());
-            }
-            CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, comment.getPostId()));
+            lockPostForCommentWrite(comment.getPostId(), false);
+            deleteAndUpdateCount(comment);
         });
+    }
+
+    private CommunityPost lockPostForCommentWrite(String postId, boolean publishedOnly) {
+        return postRepository.findByIdForCommentWrite(postId, publishedOnly)
+                .orElseThrow(() -> new ResourceNotFoundException("POST_NOT_FOUND", "帖子不存在或已删除"));
+    }
+
+    private void deleteAndUpdateCount(CommunityComment comment) {
+        String postId = comment.getPostId();
+        if (commentRepository.markDeleted(comment.getId(), LocalDateTime.now()) == 1) {
+            postRepository.decrementCommentCount(postId);
+        }
+        // A retry can still clear a stale detail if the first eviction was missed.
+        CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
     }
 
     @Transactional(readOnly = true)

@@ -1,5 +1,10 @@
 package com.kuros.kurosbackend.interaction;
 
+import com.kuros.kurosbackend.comment.api.CreateCommentRequest;
+import com.kuros.kurosbackend.comment.service.CommunityCommentService;
+import com.kuros.kurosbackend.post.domain.CommunityPost;
+import com.kuros.kurosbackend.post.domain.PostType;
+import com.kuros.kurosbackend.post.service.CommunityPostService;
 import com.kuros.kurosbackend.interaction.event.InteractionEvent;
 import com.kuros.kurosbackend.interaction.event.InteractionKind;
 import com.kuros.kurosbackend.interaction.event.InteractionType;
@@ -61,6 +66,48 @@ class InteractionMySqlIntegrationTest {
     @Autowired com.kuros.kurosbackend.interaction.repository.PostFavoriteRepository favorites;
     @Autowired jakarta.persistence.EntityManagerFactory emf;
     @Autowired org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
+
+    @Autowired CommunityCommentService comments;
+    @Autowired CommunityPostService postDetails;
+
+    @Test
+    void 同帖并发发表评论和删除同一评论保持计数() throws Exception {
+        String owner = UUID.randomUUID().toString();
+        String reader = UUID.randomUUID().toString();
+        String postId = posts.save(CommunityPost.publish(owner, PostType.GUIDE, "配队攻略", "并发评论",
+                "测试摘要", "测试正文", java.time.LocalDateTime.now())).getId();
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var start = new CountDownLatch(1);
+            var first = workers.submit(() -> {
+                start.await();
+                return comments.create(postId, reader, new CreateCommentRequest("第一条评论", null));
+            });
+            var second = workers.submit(() -> {
+                start.await();
+                return comments.create(postId, reader, new CreateCommentRequest("第二条评论", null));
+            });
+            start.countDown();
+            String commentId = first.get(15, java.util.concurrent.TimeUnit.SECONDS).id();
+            second.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(postDetails.findPublishedById(postId).commentCount()).isEqualTo(2);
+
+            var deleteStart = new CountDownLatch(1);
+            var ownerDelete = workers.submit(() -> {
+                deleteStart.await();
+                comments.delete(postId, commentId, owner);
+                return null;
+            });
+            var moderationDelete = workers.submit(() -> {
+                deleteStart.await();
+                comments.deleteForModeration(commentId);
+                return null;
+            });
+            deleteStart.countDown();
+            ownerDelete.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            moderationDelete.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(postDetails.findPublishedById(postId).commentCount()).isEqualTo(1);
+        }
+    }
 
     @Test
     void 批量状态同负载测量() {

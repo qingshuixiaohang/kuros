@@ -104,7 +104,7 @@
 | --- | --- | --- |
 | GET | `/posts/{id}/comments` | 分页查询评论，支持 `sort=hot/latest` |
 | POST | `/posts/{id}/comments` | 创建评论或一级回复 |
-| DELETE | `/posts/{id}/comments/{commentId}` | 删除当前用户自己的评论并保留占位 |
+| DELETE | `/posts/{id}/comments/{commentId}` | 仅已发布帖子的帖主可删除该帖下的评论，成功返回 `204` 并保留占位 |
 | GET | `/posts/{id}/interactions` | 查询当前用户点赞/收藏状态与计数 |
 | GET | `/interactions/batch-states?ids=a,b,c` | 批量查询当前用户对多帖的赞/藏状态（H-2：首页 Feed N+1 消除，游客返回全 0） |
 | POST/DELETE | `/posts/{id}/interactions/like` | 点赞/取消点赞 |
@@ -112,6 +112,8 @@
 | POST | `/interaction-operations` | 提交带操作编号的点赞、取消点赞、收藏或取消收藏 |
 | GET | `/interaction-operations/{operationId}` | 查询当前用户的操作结果和数据库中的当前状态 |
 | GET/POST/DELETE | `/users/{targetUserId}/follow` | 查询、关注或取消关注作者 |
+
+帖子详情 `commentCount` 统计未删除的顶层评论和一级回复。评论分页的 `meta.totalItems` 包含已删除的占位记录。
 
 提交示例：`POST /api/v1/interaction-operations`，请求体为
 `{"operationId":"<UUID>","postId":"<UUID>","type":"LIKE"}`。`type` 也可为

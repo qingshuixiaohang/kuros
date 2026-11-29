@@ -4,7 +4,9 @@ import com.kuros.kurosbackend.post.domain.CommunityPost;
 import com.kuros.kurosbackend.post.domain.PostStatus;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -128,6 +130,10 @@ public interface CommunityPostRepository extends JpaRepository<CommunityPost, St
 
     Optional<CommunityPost> findByIdAndStatus(String id, PostStatus status);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from CommunityPost p where p.id = :id and (:publishedOnly = false or p.status = PUBLISHED)")
+    Optional<CommunityPost> findByIdForCommentWrite(@Param("id") String id, @Param("publishedOnly") boolean publishedOnly);
+
     /**
      * 按 id 连同 tags 一次性抓取（切片 #14 se-03 回源组装用）。
      *
@@ -158,6 +164,14 @@ public interface CommunityPostRepository extends JpaRepository<CommunityPost, St
 
     @Query("select coalesce(sum(p.likeCount), 0) from CommunityPost p where p.authorId = :authorId and p.status = :status")
     long sumLikeCountByAuthorIdAndStatus(@Param("authorId") String authorId, @Param("status") PostStatus status);
+
+    @Modifying(flushAutomatically = true)
+    @Query("update CommunityPost p set p.commentCount = p.commentCount + 1 where p.id = :postId")
+    void incrementCommentCount(@Param("postId") String postId);
+
+    @Modifying
+    @Query("update CommunityPost p set p.commentCount = p.commentCount - 1 where p.id = :postId and p.commentCount > 0")
+    void decrementCommentCount(@Param("postId") String postId);
 
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("update CommunityPost p set p.likeCount = p.likeCount + 1, p.interactionCountVersion = p.interactionCountVersion + 1 where p.id = :postId")

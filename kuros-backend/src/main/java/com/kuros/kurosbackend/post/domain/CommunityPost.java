@@ -60,7 +60,8 @@ public class CommunityPost {
     @Column(name = "interaction_count_version", nullable = false, insertable = false, updatable = false)
     private long interactionCountVersion;
 
-    @Column(name = "comment_count", nullable = false)
+    // Owned by comment writes; stale post entities must not overwrite the counter on edit.
+    @Column(name = "comment_count", nullable = false, updatable = false)
     private long commentCount;
 
     @Column(name = "published_at", nullable = false)

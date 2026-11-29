@@ -36,13 +36,15 @@ const detailPost = {
 
 const loggedInUser = { id: "user-100", phone: "13800000001", nickname: "潮声档案员", avatarUrl: null, bio: "记录鸣潮实战", role: "USER" };
 
-/** mock 详情页所需的全部接口。返回评论数组，调用方可改。 */
-export async function mockPostDetail(page: Page) {
+/** mock 详情页所需的全部接口。 */
+export async function mockPostDetail(page: Page, commentCount = () => detailPost.commentCount) {
   await page.route("**/api/v1/auth/me", (route) => route.fulfill({ json: { data: loggedInUser } }));
   await page.route("**/api/v1/auth/csrf", (route) =>
     route.fulfill({ status: 200, headers: { "set-cookie": "XSRF-TOKEN=test-csrf-token; Path=/" }, json: { code: "SUCCESS", data: null } }),
   );
-  await page.route(`**/api/v1/posts/${DETAIL_POST_ID}`, (route) => route.fulfill({ json: { data: detailPost } }));
-  await page.route("**/api/v1/comments**", (route) => route.fulfill({ json: { data: [], meta: { page: 1, pageSize: 20, totalItems: 0, totalPages: 0 } } }));
+  await page.route(`**/api/v1/posts/${DETAIL_POST_ID}`, (route) => route.fulfill({ json: { data: { ...detailPost, commentCount: commentCount() } } }));
+  await page.route(`**/api/v1/posts/${DETAIL_POST_ID}/comments?*`, (route) =>
+    route.fulfill({ json: { data: [], meta: { page: 1, pageSize: 20, totalItems: 0, totalPages: 0 } } }),
+  );
   await page.route("**/api/v1/interactions/batch-states**", (route) => route.fulfill({ json: { code: "SUCCESS", data: { [DETAIL_POST_ID]: [0, 0] } } }));
 }
