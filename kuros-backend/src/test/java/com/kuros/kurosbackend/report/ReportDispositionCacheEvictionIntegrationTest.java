@@ -255,12 +255,18 @@ class ReportDispositionCacheEvictionIntegrationTest {
                 new CreateReportRequest("ABUSE"));
 
         commentService.delete(postId, commentId, REPORTER_ID);
+        postService.findPublishedById(postId);
+        Cache l1 = Objects.requireNonNull(cacheManager.getCache(CacheNames.POST_DETAIL));
+        assertThat(l1.get(postId)).isNotNull();
+        assertThat(redisTemplate.hasKey(L2_POST_DETAIL_PREFIX + postId)).isTrue();
 
         var handled = reportService.handle(
                 report.id(), ADMIN_ID, new HandleReportRequest("CONFIRM", "评论已由作者删除")
         );
 
         assertThat(handled.status()).isEqualTo(ReportStatus.CONFIRMED);
+        assertThat(l1.get(postId)).isNull();
+        assertThat(redisTemplate.hasKey(L2_POST_DETAIL_PREFIX + postId)).isFalse();
         assertThat(commentRepository.findById(commentId).orElseThrow().getStatus())
                 .isEqualTo(CommentStatus.DELETED);
     }

@@ -358,7 +358,21 @@ function CommentComposer({
   );
 }
 
-function PostComments({ postId, authorName, onReport }: { postId: string; authorName: string; onReport: (commentId: string) => void }) {
+function PostComments({
+  postId,
+  authorName,
+  postAuthorId,
+  commentCount,
+  onReport,
+  onCommentsChanged,
+}: {
+  postId: string;
+  authorName: string;
+  postAuthorId?: string;
+  commentCount: number;
+  onReport: (commentId: string) => void;
+  onCommentsChanged: () => void;
+}) {
   // 排序 state 必须先声明——下面的 useCommentsQuery 依赖它
   const [onlyAuthor, setOnlyAuthor] = useState(false);
   const [sortNewest, setSortNewest] = useState(false);
@@ -374,7 +388,7 @@ function PostComments({ postId, authorName, onReport }: { postId: string; author
     () => (commentsQuery.data?.pages.flatMap((page) => page.items) ?? []).map((comment, index) => commentFromApi(comment, authorName, index)),
     [commentsQuery.data, authorName],
   );
-  const totalItems = commentsQuery.data?.pages[0]?.meta?.totalItems ?? comments.length;
+  const canDeleteComments = postAuthorId !== undefined && user?.id === postAuthorId;
   const loading = commentsQuery.isPending;
   // 读失败和写失败共用这一个错误位：原实现里 submitComment 的 catch 会
   // setApiError，迁到 mutation 时只留下了 notify，内联错误行从此不再亮。
@@ -393,6 +407,7 @@ function PostComments({ postId, authorName, onReport }: { postId: string; author
     try {
       await createMutation.mutateAsync({ content, parentId });
       setReplyTo(null);
+      onCommentsChanged();
       notify(parentId ? "回复已发布" : "评论已发布");
     } catch (error) {
       // 内联错误位要跟着亮：只弹 toast 的话，提示 2.6s 后就消失了，
@@ -405,6 +420,7 @@ function PostComments({ postId, authorName, onReport }: { postId: string; author
   async function removeComment(commentId: string) {
     try {
       await deleteMutation.mutateAsync(commentId);
+      onCommentsChanged();
       notify("评论已删除");
     } catch (error) {
       notify(error instanceof Error ? error.message : "删除失败，请稍后重试");
@@ -416,7 +432,7 @@ function PostComments({ postId, authorName, onReport }: { postId: string; author
       <div className="comments-heading">
         <div>
           <button className={!onlyAuthor ? "is-active" : ""} onClick={() => setOnlyAuthor(false)} type="button">
-            全部评论<span>{totalItems}</span>
+            全部评论<span>{commentCount}</span>
           </button>
           <button className={onlyAuthor ? "is-active" : ""} onClick={() => setOnlyAuthor(true)} type="button">
             只看楼主
@@ -483,7 +499,7 @@ function PostComments({ postId, authorName, onReport }: { postId: string; author
                 <button type="button" onClick={() => onReport(comment.id)}>
                   举报
                 </button>
-                {user?.id === comment.authorId && !comment.deleted && (
+                {canDeleteComments && !comment.deleted && (
                   <button type="button" onClick={() => void removeComment(comment.id)}>
                     删除
                   </button>
@@ -557,6 +573,7 @@ export function GuidePostDetailPage({ slug }: { slug: string }) {
   // 演示 slug 初始即可渲染 demo 内容（后端可用后被真实数据替换）；UUID slug 从 loading 开始
   const [status, setStatus] = useState<"loading" | "ready" | "notFound" | "error">(() => (demoGuide ? "ready" : "loading"));
   const [reloadKey, setReloadKey] = useState(0);
+  const loadedPostId = useRef<string | null>(null);
   const [reportTarget, setReportTarget] = useState<{ type: ReportTargetType; id: string } | null>(null);
   const { notify, requestLogin } = useCommunityDemo();
   const sections = useMemo(() => (guide ? getArticleSections(guide.content) : []), [guide]);
@@ -599,6 +616,7 @@ export function GuidePostDetailPage({ slug }: { slug: string }) {
           likes: formatCount(post.likeCount),
           tags: post.tags,
         });
+        loadedPostId.current = apiPostId;
         setAuthorId(post.author.id);
         setUsingDemo(false);
         setStatus("ready");
@@ -606,7 +624,12 @@ export function GuidePostDetailPage({ slug }: { slug: string }) {
       .catch((error) => {
         if (cancelled) return;
         if (error instanceof ApiError && error.status === 404) {
+          loadedPostId.current = null;
           setStatus("notFound");
+          return;
+        }
+        if (loadedPostId.current === apiPostId) {
+          notify("评论数暂未更新，请稍后刷新页面。");
           return;
         }
         if (demoGuide) {
@@ -619,7 +642,7 @@ export function GuidePostDetailPage({ slug }: { slug: string }) {
     return () => {
       cancelled = true;
     };
-  }, [apiPostId, demoGuide, reloadKey, slug]);
+  }, [apiPostId, demoGuide, notify, reloadKey, slug]);
 
   if (status === "notFound")
     return (
@@ -712,6 +735,9 @@ export function GuidePostDetailPage({ slug }: { slug: string }) {
           </div>
           <PostComments
             authorName={guide.author}
+            postAuthorId={authorId}
+            commentCount={guide.replies}
+            onCommentsChanged={() => setReloadKey((key) => key + 1)}
             onReport={(commentId) => requestLogin(() => setReportTarget({ type: "COMMENT", id: commentId }))}
             postId={apiPostId}
           />

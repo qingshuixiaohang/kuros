@@ -485,6 +485,39 @@ class KurosBackendApplicationTests {
 
     @Test
     @DirtiesContext
+    void 新帖发表顶层评论后详情评论数从零变一() throws Exception {
+        Cookie sessionCookie = login("13800000008");
+        var created = mockMvc.perform(post("/api/v1/posts")
+                        .cookie(sessionCookie)
+                        .cookie(CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
+                        .contentType(APPLICATION_JSON)
+                        .content("""
+                                {"type":"GUIDE","category":"配队攻略","title":"评论计数测试","content":"攻略正文"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String postId = com.jayway.jsonpath.JsonPath.read(created.getResponse().getContentAsString(), "$.data.id");
+        String postPath = "/api/v1/posts/" + postId;
+
+        mockMvc.perform(get(postPath))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.commentCount").value(0));
+
+        mockMvc.perform(post(postPath + "/comments")
+                        .cookie(sessionCookie)
+                        .cookie(CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
+                        .contentType(APPLICATION_JSON)
+                        .content("{\"content\":\"这篇攻略很有帮助。\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content").value("这篇攻略很有帮助。"));
+
+        mockMvc.perform(get(postPath))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.commentCount").value(1));
+    }
+
+    @Test
+    @DirtiesContext
     void 登录用户可以发表评论但不能创建二级回复() throws Exception {
         Cookie sessionCookie = login("13800000008");
         String commentsPath = "/api/v1/posts/10000000-0000-0000-0000-000000000001/comments";
@@ -508,37 +541,98 @@ class KurosBackendApplicationTests {
     }
 
     @Test
-    @DirtiesContext
-    void 只能删除自己的评论并保留删除占位() throws Exception {
-        Cookie ownerCookie = login("13800000009");
-        String commentsPath = "/api/v1/posts/10000000-0000-0000-0000-000000000001/comments";
-        var created = mockMvc.perform(post(commentsPath)
-                        .cookie(ownerCookie)
-                        .cookie(CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
-                        .contentType(APPLICATION_JSON)
-                        .content("{\"content\":\"准备按这个顺序练一轮。\"}"))
+    void 历史帖子评论数按未删除的评论和回复回填() throws Exception {
+        // The historical fixture contains two top-level comments, one reply, and one deleted placeholder.
+        mockMvc.perform(get("/api/v1/posts/10000000-0000-0000-0000-000000000001"))
                 .andExpect(status().isOk())
-                .andReturn();
-        String responseBody = created.getResponse().getContentAsString();
-        int idStart = responseBody.indexOf("\"id\":\"") + 6;
-        String commentId = responseBody.substring(idStart, responseBody.indexOf('"', idStart));
+                .andExpect(jsonPath("$.data.commentCount").value(3));
+        mockMvc.perform(get("/api/v1/posts/10000000-0000-0000-0000-000000000002"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.commentCount").value(0));
+    }
 
-        Cookie otherCookie = login("13800000010");
+    @Test
+    @DirtiesContext
+    void 仅帖主可删除其帖子下的评论且占位不计数() throws Exception {
+        Cookie ownerCookie = sessionCookie("10000000-0000-0000-0000-000000000001");
+        Cookie commenterCookie = login("13800000009");
+        String commentsPath = "/api/v1/posts/10000000-0000-0000-0000-000000000001/comments";
+        String postPath = "/api/v1/posts/10000000-0000-0000-0000-000000000001";
+        int baseline = com.jayway.jsonpath.JsonPath.read(mockMvc.perform(get(postPath))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.data.commentCount");
+        String commentId = publishComment(commentsPath, commenterCookie, null);
+        String replyId = publishComment(commentsPath, commenterCookie, commentId);
+        mockMvc.perform(get(postPath)).andExpect(jsonPath("$.data.commentCount").value(baseline + 2));
+
         mockMvc.perform(delete(commentsPath + "/" + commentId)
-                        .cookie(otherCookie)
-                        .cookie(CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+                        .cookie(commenterCookie, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get(postPath)).andExpect(jsonPath("$.data.commentCount").value(baseline + 2));
 
-        mockMvc.perform(delete(commentsPath + "/" + commentId)
-                        .cookie(ownerCookie)
-                        .cookie(CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
-                .andExpect(status().isNoContent());
-
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mockMvc.perform(delete(commentsPath + "/" + commentId)
+                            .cookie(ownerCookie, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                    .andExpect(status().isNoContent());
+            mockMvc.perform(get(postPath)).andExpect(jsonPath("$.data.commentCount").value(baseline + 1));
+        }
         mockMvc.perform(get(commentsPath).param("pageSize", "50"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data[?(@.id == '" + commentId + "')].content").value("该评论已删除"))
-                .andExpect(jsonPath("$.data[?(@.id == '" + commentId + "')].deleted").value(true));
+                .andExpect(jsonPath("$.data[?(@.id == '" + commentId + "')].deleted").value(true))
+                .andExpect(jsonPath("$.data[?(@.id == '" + replyId + "')].deleted").value(false));
+
+        String otherPostComments = "/api/v1/posts/10000000-0000-0000-0000-000000000002/comments";
+        String otherPostCommentId = publishComment(otherPostComments, commenterCookie, null);
+        mockMvc.perform(delete(otherPostComments + "/" + otherPostCommentId)
+                        .cookie(ownerCookie, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(delete(commentsPath + "/" + otherPostCommentId)
+                        .cookie(ownerCookie, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(delete(commentsPath + "/" + replyId)
+                        .cookie(ownerCookie, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                .andExpect(status().isNoContent());
+        mockMvc.perform(get(postPath)).andExpect(jsonPath("$.data.commentCount").value(baseline));
+    }
+
+    @Test
+    @DirtiesContext
+    void 管理员审核删除评论时只扣一次评论数() throws Exception {
+        String postPath = "/api/v1/posts/10000000-0000-0000-0000-000000000001";
+        Cookie reporter = login("13800000010");
+        Cookie owner = sessionCookie("10000000-0000-0000-0000-000000000001");
+        Cookie admin = loginAsAdmin("13800000001");
+        int baseline = com.jayway.jsonpath.JsonPath.read(mockMvc.perform(get(postPath))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.data.commentCount");
+        for (boolean deletedByOwner : new boolean[]{false, true}) {
+            String commentId = publishComment(postPath + "/comments", reporter, null);
+            var report = mockMvc.perform(post("/api/v1/reports/COMMENT/" + commentId)
+                            .cookie(reporter, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
+                            .contentType(APPLICATION_JSON).content("{\"reason\":\"SPAM\"}"))
+                    .andExpect(status().isCreated()).andReturn();
+            String reportId = com.jayway.jsonpath.JsonPath.read(report.getResponse().getContentAsString(), "$.data.id");
+            if (deletedByOwner) {
+                mockMvc.perform(delete(postPath + "/comments/" + commentId)
+                                .cookie(owner, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN))
+                        .andExpect(status().isNoContent());
+            }
+            mockMvc.perform(post("/api/v1/admin/reports/" + reportId + "/handle")
+                            .cookie(admin, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
+                            .contentType(APPLICATION_JSON).content("{\"action\":\"CONFIRM\"}"))
+                    .andExpect(status().isOk());
+            mockMvc.perform(get(postPath)).andExpect(jsonPath("$.data.commentCount").value(baseline));
+        }
+    }
+
+    private String publishComment(String commentsPath, Cookie user, String parentId) throws Exception {
+        String body = parentId == null ? "{\"content\":\"实战评论\"}"
+                : "{\"content\":\"实战回复\",\"parentId\":\"" + parentId + "\"}";
+        var created = mockMvc.perform(post(commentsPath)
+                        .cookie(user, CSRF_COOKIE).header("X-XSRF-TOKEN", CSRF_TOKEN)
+                        .contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andReturn();
+        return com.jayway.jsonpath.JsonPath.read(created.getResponse().getContentAsString(), "$.data.id");
     }
 
     @Test
