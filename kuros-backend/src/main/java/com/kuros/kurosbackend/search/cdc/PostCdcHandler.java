@@ -52,19 +52,8 @@ public class PostCdcHandler {
         if (message == null) {
             return;
         }
-        // 空批次守卫：DDL（CREATE/ALTER/DROP）事件 data 为空，无需索引；直接跳过
-        List<Map<String, String>> rows = message.data();
-        if (rows == null || rows.isEmpty()) {
-            return;
-        }
-        // 只有 posts / post_tags 两表在订阅范围内（canal filter.regex 已限定）；其它表理论上不会到达，防御性忽略
-        String idColumn = postIdColumn(message.table());
-        if (idColumn == null) {
-            log.debug("忽略非目标表变更：database={} table={}", message.database(), message.table());
-            return;
-        }
-
-        Set<String> postIds = extractPostIds(rows, idColumn);
+        // affectedPostIds 内含空批次（DDL）与非目标表守卫：空集即无需索引
+        Set<String> postIds = affectedPostIds(message);
         if (postIds.isEmpty()) {
             return;
         }
@@ -80,6 +69,29 @@ public class PostCdcHandler {
                 log.debug("CDC {} {} → 回源重组索引 postId={}", message.table(), message.type(), postId);
             }
         }
+    }
+
+    /**
+     * 从一条变更里取出受影响的 postId 集合（去重、保留首次出现顺序）；非订阅目标表或空批次返回空集。
+     *
+     * <p>抽出为公共方法供 {@link PostCdcFailureService} 记录失败任务时复用——失败记录需要知道「这条消息该重放哪些
+     * postId」，与处理时的 postId 判定必须一致，避免两处各写一套判定产生漂移（对齐实现准则：复用已建立的契约）。
+     */
+    public Set<String> affectedPostIds(FlatMessage message) {
+        if (message == null) {
+            return Set.of();
+        }
+        List<Map<String, String>> rows = message.data();
+        if (rows == null || rows.isEmpty()) {
+            return Set.of();
+        }
+        // 只有 posts / post_tags 两表在订阅范围内（canal filter.regex 已限定）；其它表理论上不会到达，防御性忽略
+        String idColumn = postIdColumn(message.table());
+        if (idColumn == null) {
+            log.debug("忽略非目标表变更：database={} table={}", message.database(), message.table());
+            return Set.of();
+        }
+        return extractPostIds(rows, idColumn);
     }
 
     /** 据表名定位「能取出 postId 的列」：posts 用主键 id，post_tags 用外键 post_id；非目标表返回 null。 */
