@@ -94,7 +94,7 @@ public class PostPublishingService {
             // 不直接调用 FeedTimelineStore 是因为：① 解耦 post 与 feed 模块；② 时序保证
             // （AFTER_COMMIT 确保帖子已落库，粉丝读 timeline 时 DB 可查）。
             eventPublisher.publishEvent(new PostPublishedEvent(saved.getId(), authorId, saved.getPublishedAt()));
-            return postService.findPublishedById(saved.getId());
+            return postService.findPublishedByIdForWrite(saved.getId());
         });
     }
 
@@ -114,7 +114,7 @@ public class PostPublishingService {
         postRepository.save(post);
         replaceMedia(post.getId(), postMediaRepository.findAllByPostId(post.getId()), mediaAssets(request.mediaAssetIds(), input.content(), authorId, post.getId()));
         CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
-        return postService.findPublishedByIdForUpdate(post.getId());
+        return postService.findPublishedByIdForWrite(post.getId());
     }
 
     @Transactional
