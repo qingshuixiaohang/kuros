@@ -103,8 +103,7 @@ public class PostPublishingService {
     // evict + 让下面的 findPublishedById 回填，一旦 replaceMedia 之后 flush 失败导致回滚，
     // L2 里残留的是从未提交的新内容、旧内容又已被清掉，只能等 TTL 过期——幽灵数据。
     // 提交后再失效还顺带避免一次无谓的跨节点广播（回滚时 evict 成本纯属白花）。
-    // 返回值仍从事内读取：调用方要的是"更新后的内容"这个事实，不是缓存状态，
-    // 而事务内读到的就是即将提交的内容（同一事务内可见），语义等价且不必等提交。
+    // 返回值在事务内绕过缓存组装，读取本次修改且不将未提交内容写入缓存。
     @Transactional
     public PostDetailResponse update(String postId, String authorId, CreatePostRequest request) {
         CommunityPost post = ownedPost(postId, authorId);
@@ -115,7 +114,7 @@ public class PostPublishingService {
         postRepository.save(post);
         replaceMedia(post.getId(), postMediaRepository.findAllByPostId(post.getId()), mediaAssets(request.mediaAssetIds(), input.content(), authorId, post.getId()));
         CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
-        return postService.findPublishedById(post.getId());
+        return postService.findPublishedByIdForUpdate(post.getId());
     }
 
     @Transactional
