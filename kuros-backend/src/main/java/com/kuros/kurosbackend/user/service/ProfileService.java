@@ -107,8 +107,15 @@ public class ProfileService {
         PageResult<ProfileCommentResponse> comments = findOwnComments(userId, page, pageSize);
         PageResult<PostSummaryResponse> favorites = postService.findPublishedByIds(
                 favoriteRepository.findVisiblePostIds(userId, PostStatus.PUBLISHED, pageRequest(page, pageSize)));
-        PageResult<PublicProfileResponse> following = toPublicPage(userDirectory.following(userId, page, pageSize));
-        PageResult<PublicProfileResponse> fans = toPublicPage(userDirectory.followers(userId, page, pageSize));
+        PageResult<UserBriefDto> followingUsers = userDirectory.following(userId, page, pageSize);
+        PageResult<UserBriefDto> fanUsers = userDirectory.followers(userId, page, pageSize);
+        List<String> authorIds = java.util.stream.Stream.concat(followingUsers.items().stream(), fanUsers.items().stream())
+                .map(UserBriefDto::id).distinct().toList();
+        Map<String, CommunityPostRepository.AuthorCounts> counts = authorIds.isEmpty() ? Map.of()
+                : postRepository.countPublishedByAuthors(authorIds, PostStatus.PUBLISHED).stream()
+                        .collect(Collectors.toMap(CommunityPostRepository.AuthorCounts::getAuthorId, count -> count));
+        PageResult<PublicProfileResponse> following = toPublicPage(followingUsers, counts);
+        PageResult<PublicProfileResponse> fans = toPublicPage(fanUsers, counts);
         long postCount = postService.publishedPostCount(userId);
         long likeCount = postService.publishedPostLikeCount(userId);
         return new ProfileOverviewResponse(
@@ -124,11 +131,15 @@ public class ProfileService {
 
     /**
      * 关注/粉丝分页：Feign 返回的是 UserBriefDto（无本地内容统计），
-     * 这里逐个补上本地 postCount/likeCount 组装成 PublicProfileResponse——
-     * 被关注用户的帖子仍在本库，本地聚合可算，无需二次跨服务。
+     * 从当前页的批量聚合结果补上 postCount/likeCount；没有已发布帖子的用户返回零。
      */
-    private PageResult<PublicProfileResponse> toPublicPage(PageResult<UserBriefDto> page) {
-        List<PublicProfileResponse> items = page.items().stream().map(this::toPublic).toList();
+    private PageResult<PublicProfileResponse> toPublicPage(PageResult<UserBriefDto> page,
+            Map<String, CommunityPostRepository.AuthorCounts> counts) {
+        List<PublicProfileResponse> items = page.items().stream().map(user -> {
+            CommunityPostRepository.AuthorCounts count = counts.get(user.id());
+            return new PublicProfileResponse(user.id(), user.nickname(), user.avatarUrl(), user.bio(),
+                    count == null ? 0 : count.getPostCount(), count == null ? 0 : count.getLikeCount());
+        }).toList();
         return new PageResult<>(items, page.meta());
     }
 
