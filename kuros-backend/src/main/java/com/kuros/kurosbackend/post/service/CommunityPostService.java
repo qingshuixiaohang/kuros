@@ -134,6 +134,14 @@ public class CommunityPostService {
     // 独立详情请求只给本地数据读取开事务。发帖和编辑仍可在调用方事务里读取尚未提交的内容。
     @Transactional(propagation = Propagation.SUPPORTS, readOnly = true)
     public PostDetailResponse findPublishedById(String id) {
+        return findPublishedById(id, false);
+    }
+
+    PostDetailResponse findPublishedByIdForUpdate(String id) {
+        return findPublishedById(id, true);
+    }
+
+    private PostDetailResponse findPublishedById(String id, boolean bypassCache) {
         AtomicReference<CommunityPost> postRef = new AtomicReference<>();
         Supplier<CommunityPost> loadPost = () -> postRef.updateAndGet(cached -> cached != null ? cached
                 : postRepository.findByIdAndStatus(id, PostStatus.PUBLISHED).orElse(null));
@@ -142,7 +150,7 @@ public class CommunityPostService {
             return post != null ? post : detailReadTransaction.execute(status -> loadPost.get());
         };
 
-        PostDetailContent content = twoLevelCache.get(CacheNames.POST_DETAIL, id, PostDetailContent.class, () -> {
+        Supplier<PostDetailContent> loadContent = () -> {
             PostDetailData detail = detailReadTransaction.execute(status -> {
                 CommunityPost post = loadPost.get();
                 return post == null ? null : new PostDetailData(post, tagNames(post), media(post.getId()));
@@ -152,7 +160,10 @@ public class CommunityPostService {
             }
             // 详情单帖：批量接口取单元素（内部契约只有 batch，无需为单查扩面）
             return toContent(detail, userDirectory.findAuthors(List.of(detail.post().getAuthorId())));
-        });
+        };
+        // 编辑事务尚未提交，既不能读取旧缓存，也不能将未提交的内容写入缓存。
+        PostDetailContent content = bypassCache ? loadContent.get()
+                : twoLevelCache.get(CacheNames.POST_DETAIL, id, PostDetailContent.class, loadContent);
         if (content == null) {
             // 内容 null = 本次查无 或 命中空值哨兵，二者对外语义一致：帖子不存在或已删除
             throw new ResourceNotFoundException("POST_NOT_FOUND", "帖子不存在或已删除");
