@@ -64,6 +64,17 @@ public class InternalUserService {
         return ordered.stream().map(usersById::get).filter(Objects::nonNull).map(UserBriefResponse::from).toList();
     }
 
+    public record FollowingIds(List<String> items, String nextCursor) { }
+
+    public FollowingIds findFollowingIds(String userId, String cursor) {
+        ensureUser(userId);
+        int batchSize = 500;
+        List<String> ids = followRepository.findFollowingIds(userId, cursor, PageRequest.of(0, batchSize + 1));
+        boolean hasMore = ids.size() > batchSize;
+        List<String> items = hasMore ? List.copyOf(ids.subList(0, batchSize)) : ids;
+        return new FollowingIds(items, hasMore ? items.getLast() : null);
+    }
+
     /** 某用户的关注列表（该用户关注了谁）。用户不存在 → 404（与公开端点语义一致）。 */
     public PageResult<UserBriefResponse> findFollowing(String userId, int page, int pageSize) {
         ensureUser(userId);

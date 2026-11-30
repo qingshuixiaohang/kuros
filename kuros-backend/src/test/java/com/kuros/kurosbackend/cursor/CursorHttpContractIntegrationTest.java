@@ -85,9 +85,7 @@ class CursorHttpContractIntegrationTest {
     @BeforeEach
     void setUp() {
         reset(users);
-        when(users.following(eq(USER), anyInt(), anyInt())).thenReturn(new PageResult<>(
-                List.of(new UserBriefDto(AUTHOR, "作者", null, null)),
-                new PageMeta(1, 50, 1, 1)));
+        when(users.followingIds(eq(USER))).thenReturn(java.util.Set.of(AUTHOR));
         when(users.toAuthor(anyString(), anyMap()))
                 .thenAnswer(call -> new AuthorResponse(call.getArgument(0), "作者", null, null));
 
