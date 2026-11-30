@@ -2,6 +2,7 @@ package com.kuros.kurosbackend.cache;
 
 import com.kuros.kurosbackend.TestDatabases;
 import com.kuros.kurosbackend.post.service.CommunityPostService;
+import com.kuros.kurosbackend.shared.cache.CacheNames;
 import com.kuros.kurosbackend.shared.cache.TwoLevelCache;
 import com.kuros.kurosbackend.shared.exception.ResourceNotFoundException;
 import org.junit.jupiter.api.BeforeEach;
@@ -146,10 +147,13 @@ class CacheBreakdownIntegrationTest {
     @Test
     void 查询不存在帖子两次均抛NotFound并写入哨兵() {
         String missingId = "00000000-0000-0000-0000-000000000099";
+        // 版本栅栏下，空值哨兵同样受版本校验保护：版本键缺失即视为异常、不回填。
+        // 为验证哨兵的防穿透行为，先对该键做一次失效建立版本基线（新建资源/编辑删除的写路径都会这样做）。
+        twoLevelCache.evict(CacheNames.POST_DETAIL, missingId);
 
         assertThatThrownBy(() -> postService.findPublishedById(missingId))
                 .isInstanceOf(ResourceNotFoundException.class);
-        // 第一次查无 → 详情缓存写入空值哨兵
+        // 第一次查无 → 版本基线存在且匹配，详情缓存写入空值哨兵
         assertThat(redisTemplate.opsForValue().get("cache:postDetail:" + missingId)).isEqualTo(NULL_SENTINEL);
 
         // 第二次命中哨兵：仍抛 404，但不再穿透 DB
