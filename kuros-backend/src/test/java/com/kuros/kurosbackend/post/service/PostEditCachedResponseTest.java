@@ -49,7 +49,7 @@ class PostEditCachedResponseTest {
         @SuppressWarnings("unchecked") ObjectProvider<CacheManager> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(l1);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
-        TwoLevelCache cache = new TwoLevelCache(provider, redis, mock(DistributedLock.class), "caffeine", 60, 30, 3, 0, 0);
+        TwoLevelCache cache = new TwoLevelCache(provider, redis, mock(DistributedLock.class), "caffeine", 60, 30, 3, 0, 0, 600, 2);
         PostDetailContent oldContent = new PostDetailContent(post.getId(), PostType.GENERAL, "category", "old title", "old excerpt", "old body", null, post.getPublishedAt(), 0, 0, List.of(), null, List.of());
         l1.getCache(CacheNames.POST_DETAIL).put(post.getId(), oldContent);
 
