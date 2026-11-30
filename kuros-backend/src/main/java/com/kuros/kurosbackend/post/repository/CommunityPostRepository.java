@@ -160,6 +160,15 @@ public interface CommunityPostRepository extends JpaRepository<CommunityPost, St
                                        @Param("afterId") String afterId,
                                        Pageable pageable);
 
+    interface AuthorCounts {
+        String getAuthorId();
+        long getPostCount();
+        long getLikeCount();
+    }
+
+    @Query("select p.authorId as authorId, count(p) as postCount, coalesce(sum(p.likeCount), 0) as likeCount from CommunityPost p where p.authorId in :authorIds and p.status = :status group by p.authorId")
+    List<AuthorCounts> countPublishedByAuthors(@Param("authorIds") java.util.Collection<String> authorIds, @Param("status") PostStatus status);
+
     long countByAuthorIdAndStatus(String authorId, PostStatus status);
 
     @Query("select coalesce(sum(p.likeCount), 0) from CommunityPost p where p.authorId = :authorId and p.status = :status")
