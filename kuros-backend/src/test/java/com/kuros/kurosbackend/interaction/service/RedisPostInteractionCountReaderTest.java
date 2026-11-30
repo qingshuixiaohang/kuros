@@ -35,13 +35,13 @@ class RedisPostInteractionCountReaderTest {
     }
 
     @Test
-    void delegatesEachDatabaseBaselineToItsMatchingRedisCount() {
+    void redis未命中时点赞读取已提交计数而收藏使用调用方基线() {
         TestInteractionRedisStore redisStore = new TestInteractionRedisStore();
         var likes = org.mockito.Mockito.mock(com.kuros.kurosbackend.post.repository.CommunityPostRepository.class);
         org.mockito.Mockito.when(likes.readCommittedLikeCount("post-2")).thenReturn(21L);
         RedisPostInteractionCountReader reader = new RedisPostInteractionCountReader(redisStore, likes);
 
-        PostInteractionCounts counts = reader.readForPost("post-2", () -> 21L, () -> 5L);
+        PostInteractionCounts counts = reader.readForPost("post-2", () -> 999L, () -> 5L);
 
         assertThat(counts).isEqualTo(new PostInteractionCounts(21L, 5L));
         assertThat(redisStore.kinds).containsExactly(InteractionKind.LIKE, InteractionKind.FAVORITE);
