@@ -101,6 +101,8 @@ class PostIndexServiceIntegrationTest {
         registry.add("app.feign.kuros-user.url", userDirectory::baseUrl);
         // sec-01 A2 漏洞修复：内部共享密钥（与桩期望值同源）。漏配 → 桩 401 → 回源红。
         registry.add("app.internal.token", () -> "test-internal-token");
+        // Spec-203：旧索引保留窗口设为 0，使「保留窗口后删除」在测试中同步生效，可直接断言旧索引被删除。
+        registry.add("app.search.reindex.old-index-retention-seconds", () -> "0");
     }
 
     @Autowired PostIndexService postIndexService;
@@ -193,7 +195,7 @@ class PostIndexServiceIntegrationTest {
     }
 
     @Test
-    void 全量重建零停机切别名且旧索引删除() {
+    void 全量重建零停机切别名且旧索引经保留窗口后删除() throws InterruptedException {
         String a = seedPost("重建帖A", "正文A", List.of("重建"), 0, 0);
         String b = seedPost("重建帖B", "正文B", List.of("重建"), 0, 0);
         // 先建立 v1（ensureAlias）并写入，模拟「已有旧索引」
@@ -203,14 +205,23 @@ class PostIndexServiceIntegrationTest {
         long indexed = postIndexService.reindexAll();
 
         assertThat(indexed).isEqualTo(2L);
-        // 别名原子切到 v2、旧 v1 删除（零停机重建的可观测结果）
+        // 别名原子切到 v2（零停机重建的可观测结果）
         assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v2");
-        assertThat(operations.indexOps(IndexCoordinates.of("post_search_v1")).exists()).isFalse();
         postIndexService.refresh();
         // 两篇文档仍经别名可读（重建未丢数据）
         assertThat(postIndexService.findById(a)).isPresent();
         assertThat(postIndexService.findById(b)).isPresent();
         assertThat(countAll()).isEqualTo(2L);
+        // Spec-203：旧索引经保留窗口（此处配为 0s）后延迟删除。延迟删除由调度线程异步执行，
+        // 预留短暂等待轮询确认，避免与调度落点竞态导致误报。
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (operations.indexOps(IndexCoordinates.of("post_search_v1")).exists()
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100);
+        }
+        assertThat(operations.indexOps(IndexCoordinates.of("post_search_v1")).exists())
+                .as("保留窗口到期后旧索引应被延迟删除")
+                .isFalse();
     }
 
     @Test

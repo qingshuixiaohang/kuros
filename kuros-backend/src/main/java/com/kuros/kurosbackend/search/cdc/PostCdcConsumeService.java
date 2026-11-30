@@ -79,26 +79,26 @@ public class PostCdcConsumeService {
             if (reconsumeTimes < maxReconsumeTimes) {
                 // 未达上限：挂起重投，给瞬时故障（DB/Feign/ES 抖动）自愈机会。
                 log.warn("CDC 索引处理失败，挂起重投（第 {} 次，上限 {}）: postIds={}",
-                        reconsumeTimes + 1, maxReconsumeTimes, postIdsOf(message), failure);
+                        reconsumeTimes + 1, maxReconsumeTimes, logLabelFor(message), failure);
                 return ConsumeStatus.SUSPEND;
             }
             // 达上限：记录失败任务后确认，交由管理员重放，避免无限挂起阻塞队列。
             try {
                 failureService.recordFailure(message, failure.getClass().getName(), reconsumeTimes);
                 log.error("CDC 索引处理重试 {} 次仍失败，已记录失败任务待重放: postIds={}",
-                        reconsumeTimes + 1, postIdsOf(message), failure);
+                        reconsumeTimes + 1, logLabelFor(message), failure);
                 return ConsumeStatus.SUCCESS;
             } catch (Exception recordingFailure) {
                 // 记录也失败：失败未落库，确认即静默丢失——保持挂起继续重试。
                 log.error("CDC 失败任务记录也失败，保持挂起重试（未确认）: postIds={}",
-                        postIdsOf(message), recordingFailure);
+                        logLabelFor(message), recordingFailure);
                 return ConsumeStatus.SUSPEND;
             }
         }
     }
 
-    /** 从变更里取受影响的 postId，仅用于日志（失败时可能数据不全，故保守取首个）。 */
-    private String postIdsOf(FlatMessage message) {
+    /** 从变更里取一段日志标签（首个变更行或表:类型），仅用于日志（失败时可能数据不全，故保守取首个）。 */
+    private String logLabelFor(FlatMessage message) {
         try {
             List<Map<String, String>> rows = message.data();
             if (rows == null || rows.isEmpty()) {

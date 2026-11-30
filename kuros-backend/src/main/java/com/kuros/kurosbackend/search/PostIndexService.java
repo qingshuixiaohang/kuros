@@ -95,11 +95,10 @@ public class PostIndexService {
      * @return 本次重建索引的文档数
      */
     public long reindexAll() {
-        // 重建动作：建新索引、bulk 写入、切别名，返回 ReindexResult（含是否已切换）
+        // 重建动作：建新索引、bulk 写入、切别名，返回 ReindexResult（含文档数与是否已切换）
+        // 切换结果（switched）由动作内部确认实际别名后写入结果，屏障据此决定是否重放暂存。
         SearchIndexManager.ReindexResult result = reindexBarrier.runReindex(
                 () -> indexManager.reindex(this::bulkWriteIndex),
-                // 仅当别名已切换到新索引时重放暂存；切换失败保持旧索引，暂存交由消费积压追平
-                SearchIndexManager.ReindexResult::switched,
                 // 重放暂存：切换成功后在新索引上重放排空期间暂存的更新
                 this::index);
         return result.count();

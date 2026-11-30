@@ -7,10 +7,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -89,20 +89,39 @@ public class ReindexBarrier {
     }
 
     /**
+     * 读取排空开始时间戳（观测用，Spec-203 故事 11「重建期间的搜索可用性/恢复表现可观测」）。
+     *
+     * <p>{@link #beginDrain} 把开始时间写入 {@link #STARTED_AT_KEY}，{@link #endDrain} 释放屏障时删除。
+     * 本方法供运维/诊断在排空期间或结束后读取「本次重建从何时开始」，用于滞后范围与恢复耗时排查。
+     *
+     * @return 排空开始的毫秒时间戳；不在排空（键已随 endDrain 删除）或 Redis 不可达时返回 empty
+     */
+    public OptionalLong getDrainStartedAt() {
+        try {
+            String value = redis.opsForValue().get(STARTED_AT_KEY);
+            return value == null ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(value));
+        } catch (RuntimeException e) {
+            // 观测辅助：读取失败不影响重建主链路，按「不可观测」返回 empty。
+            log.warn("读取排空开始时间失败，按无值处理: {}", e.toString());
+            return OptionalLong.empty();
+        }
+    }
+
+    /**
      * 执行一次全量重建，包揽「获取排空锁 → 竖起排空屏障 → 执行重建 → 重放暂存 → 释放屏障」的完整生命周期。
      *
      * <p>排他：未抢到锁立即抛 {@link ReindexConflictException#CODE_IN_PROGRESS}，不排队等待（等待时间
      * 不可控，运维应自行决定重试时机）。持锁期间租约续期失败则在切别名前放弃，抛
      * {@link ReindexConflictException#CODE_LEASE_LOST}，保持现有别名与消费。
      *
-     * @param reindexAction 实际重建动作（建新索引、写入、切别名），由 {@link PostIndexService} 提供
-     * @param switchedTest   重建动作返回值的「是否已切换别名」判定；仅在切换成功时重放暂存，
-     *                       切换失败/不确定时暂存写入仍在旧索引可读，交由消费积压追平
+     * @param reindexAction 实际重建动作（建新索引、写入、切别名），由 {@link PostIndexService} 提供；
+     *                      其返回值携带「别名是否已切换」的结果
      * @param indexFn       重放暂存用的索引函数（{@code PostIndexService#index}），避免与 PostIndexService 循环依赖
-     * @return 重建动作的返回值（如索引文档数）
+     * @return 重建动作的返回值（含文档数与是否已切换）
      */
-    public <T> T runReindex(Supplier<T> reindexAction, Predicate<T> switchedTest, Consumer<String> indexFn) {
-        T result = lock.withLockWhileOwned(LOCK_KEY, lockTtlSeconds, owned -> {
+    public SearchIndexManager.ReindexResult runReindex(Supplier<SearchIndexManager.ReindexResult> reindexAction,
+                                                       Consumer<String> indexFn) {
+        SearchIndexManager.ReindexResult result = lock.withLockWhileOwned(LOCK_KEY, lockTtlSeconds, owned -> {
             if (!owned.getAsBoolean()) {
                 // 租约续期失败：放弃本次重建，保持现有别名与消费，不冒无锁切别名的风险。
                 throw new ReindexConflictException(ReindexConflictException.CODE_LEASE_LOST,
@@ -115,10 +134,10 @@ public class ReindexBarrier {
                     throw new ReindexConflictException(ReindexConflictException.CODE_LEASE_LOST,
                             "重建写索引阶段租约失效，放弃切别名以保持现有别名");
                 }
-                T value = reindexAction.get();
+                SearchIndexManager.ReindexResult value = reindexAction.get();
                 // 仅在别名已切换到新索引时重放暂存：未切换时暂存写入仍在旧索引可读，
                 // 消费恢复后随积压追平，无需重放（避免对可能降级的 ES 做冗余回源）。
-                if (switchedTest.test(value)) {
+                if (value.switched()) {
                     reapplyPending(indexFn);
                 } else {
                     log.info("重建未切换别名（保持旧索引），暂存交由消费积压与失败重放兜底，不重放");
@@ -127,7 +146,9 @@ public class ReindexBarrier {
             } catch (RuntimeException failure) {
                 // 重建/切换失败：恢复消费（清空排空标记），暂存交由消费积压与失败重放兜底。
                 // 切换结果不确定性由 SearchIndexManager 内部确认实际别名后决定是否上抛；此处统一恢复消费。
-                recoverDrain(failure);
+                // 仅记录中断原因：屏障的实际清理由 endDrain 的 finally 保证（无论是否抛异常都会执行）。
+                log.warn("全量重建失败，恢复消费（保持现有别名，暂存交由消费积压与失败重放兜底）: {}",
+                        failure.getClass().getSimpleName());
                 throw failure;
             } finally {
                 endDrain();
@@ -194,12 +215,6 @@ public class ReindexBarrier {
             log.warn("读取暂存清单失败，交由消费积压兜底: {}", e.toString());
             return Set.of();
         }
-    }
-
-    /** 失败恢复：记录排空中断原因，交由 endDrain 清除标记（暂存已在 reapplyPending 失败路径下保留或清空）。 */
-    private void recoverDrain(RuntimeException failure) {
-        log.warn("全量重建失败，恢复消费（保持现有别名，暂存交由消费积压与失败重放兜底）: {}",
-                failure.getClass().getSimpleName());
     }
 
     /** 释放排空屏障：清空排空标记与时间戳（暂存已在重放或恢复时处理）。 */

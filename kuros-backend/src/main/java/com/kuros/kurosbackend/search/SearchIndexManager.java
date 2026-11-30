@@ -2,6 +2,7 @@ package com.kuros.kurosbackend.search;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
 import org.springframework.data.elasticsearch.core.IndexOperations;
 import org.springframework.data.elasticsearch.core.document.Document;
@@ -9,8 +10,10 @@ import org.springframework.data.elasticsearch.core.index.AliasAction;
 import org.springframework.data.elasticsearch.core.index.AliasActionParameters;
 import org.springframework.data.elasticsearch.core.index.AliasActions;
 import org.springframework.data.elasticsearch.core.mapping.IndexCoordinates;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -18,8 +21,10 @@ import java.util.function.Function;
  * 搜索索引别名生命周期管理（切片 #14 se-03）。
  *
  * <p>核心设计：对外只暴露别名 {@code post_search}，真实索引带版本号 {@code post_search_v1 / v2 / ...}。
- * 读写走别名 → 全量重建时先把新数据 bulk 写进 {@code v{n+1}}，写完再「原子切别名 + 删旧索引」，
+ * 读写走别名 → 全量重建时先把新数据 bulk 写进 {@code v{n+1}}，写完再「原子切别名 + 延迟删旧索引」，
  * 全程搜索不中断（zero-downtime reindex，ADR 0007）。若直接对真实索引 delete+recreate，重建窗口内搜索会命中空索引。
+ * 切别名成功后旧索引不立即删除，而是保留一段可配置的 {@code app.search.reindex.old-index-retention-seconds}
+ * 再延迟删除（Spec-203）：保留旧索引便于切换后排查，且即便回滚到旧索引，切换后已发生的更新也不会被删除抵消。
  *
  * <p>别名创建有两条幂等触发路径（都软失败：ES 不可用只影响搜索，绝不阻断主链路或应用启动）：
  * <ol>
@@ -39,9 +44,15 @@ public class SearchIndexManager {
     static final String INDEX_PREFIX = "post_search_v";
 
     private final ElasticsearchOperations operations;
+    private final TaskScheduler taskScheduler;
+    private final long oldIndexRetentionSeconds;
 
-    public SearchIndexManager(ElasticsearchOperations operations) {
+    public SearchIndexManager(ElasticsearchOperations operations,
+                              TaskScheduler taskScheduler,
+                              @Value("${app.search.reindex.old-index-retention-seconds:300}") long oldIndexRetentionSeconds) {
         this.operations = operations;
+        this.taskScheduler = taskScheduler;
+        this.oldIndexRetentionSeconds = oldIndexRetentionSeconds;
     }
 
     /**
@@ -88,7 +99,7 @@ public class SearchIndexManager {
 
     /**
      * 零停机全量重建：建 {@code v{n+1}} → 由 {@code writer} 把全量文档 bulk 写入新索引 →
-     * 原子切别名（remove 旧 + add 新，ES 在单次 _aliases 调用内原子生效）→ 删旧索引。
+     * 原子切别名（remove 旧 + add 新，ES 在单次 _aliases 调用内原子生效）→ 延迟删旧索引。
      *
      * <p>切换失败处理（Issue #209）：ES 的 {@code _aliases} 调用本身原子（要么全生效、要么全不生效），
      * 但客户端超时等场景下「调用抛异常但实际已生效」的结果<b>不确定</b>。此时不直接上抛，而是先确认
@@ -117,9 +128,12 @@ public class SearchIndexManager {
 
         boolean switched = switchAliasConfirmed(oldIndex, newIndex);
         if (switched && oldIndex != null) {
-            deleteIndex(oldIndex);
+            // Spec-203：旧索引保留一段可配置的窗口再删，而非立即删除。保留旧索引便于切换后排查，
+            // 且若运维回滚到旧索引，切换后已发生的更新不会被删除抵消（回滚也需补偿）。
+            scheduleOldIndexDeletion(oldIndex);
         }
-        log.info("搜索索引全量重建完成：{} -> {}，共 {} 篇，切换={}", oldIndex, newIndex, count, switched);
+        log.info("搜索索引全量重建完成：{} -> {}，共 {} 篇，切换={}，旧索引将在 {}s 后删除",
+                oldIndex, newIndex, count, switched, oldIndexRetentionSeconds);
         return new ReindexResult(count, switched);
     }
 
@@ -198,6 +212,25 @@ public class SearchIndexManager {
         } catch (RuntimeException e) {
             // 删旧索引失败不影响新索引已生效的读写，仅记警告（可由运维手动清理残留）
             log.warn("删除旧索引 {} 失败（不影响别名已切换）：{}", indexName, e.toString());
+        }
+    }
+
+    /**
+     * 延迟删除旧索引：切换成功后把删除推迟到保留窗口之后。
+     *
+     * <p>复用容器的 {@link TaskScheduler}（与 {@code @Scheduled} 定时任务同源，见
+     * {@code @EnableScheduling} 的自动配置），一次性延迟任务，不新增调度线程池。
+     * {@link #deleteIndex} 本身幂等且内部消化异常：保留窗口内索引可能已被运维手动删除或
+     * 被异常触发删除，届时此处再删只会得到「不存在」，不影响别名已切换的读写。
+     * 调度本身失败（如调度器关闭）只记警告——旧索引多留一份不阻断搜索，最终仍可由运维清理。
+     */
+    private void scheduleOldIndexDeletion(String oldIndex) {
+        try {
+            taskScheduler.schedule(() -> deleteIndex(oldIndex),
+                    Instant.now().plusSeconds(oldIndexRetentionSeconds));
+        } catch (RuntimeException e) {
+            // 延迟删除未排上：旧索引会多保留一份（不阻断读写），记警告交由运维兜底清理。
+            log.warn("排定旧索引 {} 延迟删除失败（将保留，需运维手动清理）：{}", oldIndex, e.toString());
         }
     }
 

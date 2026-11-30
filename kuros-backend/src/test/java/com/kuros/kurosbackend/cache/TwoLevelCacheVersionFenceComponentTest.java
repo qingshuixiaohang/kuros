@@ -226,8 +226,9 @@ class TwoLevelCacheVersionFenceComponentTest {
 
         assertThat(returned).isSameAs(value);
         assertThat(redisTemplate.opsForValue().get(l2Key(key)))
-                .as("版本键缺失时内容键不得被回填").isNull();
-        assertThat(l1Value(key)).as("版本键缺失时 L1 不得被回填").isNull();
+                .as("版本键缺失时内容键不得被回填（栅栏核心：不写 L2）").isNull();
+        assertThat(l1Value(key)).as("降级窗口内将本次 DB 结果写回 L1 以限制回源频率（有界，短 TTL）")
+                .isSameAs(value);
         assertThat(redisTemplate.hasKey(degradedKey(key))).as("异常期间写入有界降级标记").isTrue();
     }
 
@@ -248,8 +249,9 @@ class TwoLevelCacheVersionFenceComponentTest {
 
         assertThat(returned).as("DB 结果照常返回").isNotNull();
         assertThat(redisTemplate.opsForValue().get(l2Key(key)))
-                .as("版本键缺失时不得以默认值兜底接受快照").isNull();
-        assertThat(l1Value(key)).as("版本键缺失时不得写回 L1").isNull();
+                .as("版本键缺失时不得以默认值兜底接受快照（栅栏核心：不写 L2）").isNull();
+        assertThat(l1Value(key)).as("降级窗口内仅将本次 DB 结果写回 L1 限制回源频率，不写 L2 不引入 ABA")
+                .isSameAs(returned);
     }
 
     @Test
