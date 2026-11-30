@@ -78,12 +78,8 @@ class FeedTimelineAuthorCleanupIntegrationTest {
     void setUp() {
         org.mockito.Mockito.when(users.toAuthor(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyMap()))
                 .thenAnswer(call -> new com.kuros.kurosbackend.shared.api.AuthorResponse(call.getArgument(0), "作者", null, null));
-        org.mockito.Mockito.when(users.following(org.mockito.ArgumentMatchers.anyString(),
-                org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt()))
-                .thenReturn(new com.kuros.kurosbackend.shared.api.PageResult<>(
-                        List.of(new com.kuros.kurosbackend.user.client.UserBriefDto(AUTHOR_B, "作者", null, null),
-                                new com.kuros.kurosbackend.user.client.UserBriefDto(AUTHOR_C, "作者", null, null)),
-                        new com.kuros.kurosbackend.shared.api.PageMeta(1, 50, 2, 1)));
+        org.mockito.Mockito.when(users.followingIds(org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(java.util.Set.of(AUTHOR_B, AUTHOR_C));
         timelineStore.clear(FOLLOWER);
         jdbcTemplate.update("DELETE FROM post_media");
         jdbcTemplate.update("DELETE FROM post_tags");

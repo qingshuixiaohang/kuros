@@ -7,7 +7,6 @@ import com.kuros.kurosbackend.post.service.CommunityPostService;
 import com.kuros.kurosbackend.post.domain.PostStatus;
 import com.kuros.kurosbackend.post.repository.CommunityPostRepository;
 import com.kuros.kurosbackend.user.client.UserDirectoryFacade;
-import com.kuros.kurosbackend.user.client.UserBriefDto;
 import com.kuros.kurosbackend.shared.api.CursorCodec;
 import com.kuros.kurosbackend.shared.api.CursorPageResult;
 import com.kuros.kurosbackend.shared.api.PageMeta;
@@ -21,7 +20,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -141,13 +139,7 @@ public class FeedService {
     }
 
     private Set<String> reconcileFollowing(String userId) {
-        Set<String> following = new HashSet<>();
-        int page = 1;
-        PageResult<UserBriefDto> result;
-        do {
-            result = users.following(userId, page++, MAX_PAGE_SIZE);
-            result.items().stream().map(UserBriefDto::id).forEach(following::add);
-        } while (page <= result.meta().totalPages());
+        Set<String> following = users.followingIds(userId);
 
         String snapshot = String.join(",", following.stream().sorted().toList());
         if (!timelineStore.hasFollowingSnapshot(userId, snapshot)) {

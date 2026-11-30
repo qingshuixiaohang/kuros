@@ -136,6 +136,45 @@ class UserFollowIntegrationTest {
         jdbcTemplate.execute("DELETE FROM user_follows");
     }
 
+    @Test
+    void 内部关注编号跨批读取且不遗漏() throws Exception {
+        String reader = SEED_USER_1;
+        List<Object[]> users = new ArrayList<>();
+        List<Object[]> follows = new ArrayList<>();
+        for (int i = 0; i < 1001; i++) {
+            String id = String.format("feed-test-%04d", i);
+            users.add(new Object[]{id, "feed-phone-" + i, "feed-test"});
+            follows.add(new Object[]{reader, id});
+        }
+        jdbcTemplate.batchUpdate("INSERT INTO users (id,phone,nickname,status,role,created_at,updated_at) VALUES (?,?,?,'NORMAL','USER',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", users);
+        jdbcTemplate.batchUpdate("INSERT INTO user_follows (follower_id,followed_id,created_at) VALUES (?,?,CURRENT_TIMESTAMP)", follows);
+        String path = "/internal/v1/users/" + reader + "/following-ids";
+        String first = mockMvc.perform(get(path).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andReturn().getResponse().getContentAsString();
+        String cursor1 = JsonPath.read(first, "$.data.nextCursor");
+        String second = mockMvc.perform(get(path).param("cursor", cursor1).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andReturn().getResponse().getContentAsString();
+        String cursor2 = JsonPath.read(second, "$.data.nextCursor");
+        String third = mockMvc.perform(get(path).param("cursor", cursor2).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andReturn().getResponse().getContentAsString();
+        List<String> all = new ArrayList<>(JsonPath.read(first, "$.data.items"));
+        all.addAll(JsonPath.read(second, "$.data.items"));
+        all.addAll(JsonPath.read(third, "$.data.items"));
+        assertEquals(1001, new java.util.HashSet<>(all).size());
+        assertEquals("feed-test-0000", all.getFirst());
+        assertEquals("feed-test-1000", all.getLast());
+        jdbcTemplate.update("DELETE FROM user_follows WHERE follower_id = ? AND followed_id = ?", reader, "feed-test-1000");
+        mockMvc.perform(get(path).param("cursor", cursor1).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andExpect(jsonPath("$.data.nextCursor").doesNotExist());
+        jdbcTemplate.update("DELETE FROM user_follows WHERE follower_id = ?", reader);
+        mockMvc.perform(get(path).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(0)));
+    }
+
     // ---- 公开关注链路 ----
 
     @Test

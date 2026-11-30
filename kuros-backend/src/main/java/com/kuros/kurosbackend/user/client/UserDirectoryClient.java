@@ -38,6 +38,12 @@ public interface UserDirectoryClient {
     @GetMapping("/internal/v1/users/batch")
     ApiResponse<List<UserBriefDto>> batch(@RequestParam("ids") List<String> ids);
 
+    record FollowingIds(List<String> items, String nextCursor) { }
+
+    @GetMapping("/internal/v1/users/{userId}/following-ids")
+    ApiResponse<FollowingIds> followingIds(@PathVariable("userId") String userId,
+                                          @RequestParam(value = "cursor", required = false) String cursor);
+
     /** 某用户的关注列表（该用户关注了谁），分页。用户不存在 → 服务端 404。 */
     @GetMapping("/internal/v1/users/{userId}/following")
     ApiResponse<List<UserBriefDto>> following(

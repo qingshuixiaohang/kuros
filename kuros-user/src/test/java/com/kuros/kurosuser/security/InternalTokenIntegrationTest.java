@@ -79,6 +79,17 @@ class InternalTokenIntegrationTest {
     }
 
     @Test
+    void 关注编号接口保护内部访问并校验用户() throws Exception {
+        String path = "/internal/v1/users/00000000-0000-0000-0000-0000000000ff/following-ids";
+        mockMvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mockMvc.perform(get(path).header(INTERNAL_TOKEN_HEADER, "test-internal-token"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/internal/v1/users/10000000-0000-0000-0000-000000000001/following-ids")
+                        .header(INTERNAL_TOKEN_HEADER, "test-internal-token"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items").isArray());
+    }
+
+    @Test
     void 内部令牌校验不影响非internal路径() throws Exception {
         // 匿名访问公开认证路径：既不该因内部令牌被拒（401 的语义来自 SaToken），
         // 也不该因令牌校验放行登录态——这里只证明拦截器没把范围扩大到 internal 之外。

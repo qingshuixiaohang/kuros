@@ -70,8 +70,7 @@ class FollowingRelationshipIntegrationTest {
         String author = "existing-author";
         CommunityPost post = posts.save(CommunityPost.publish(author, PostType.GUIDE, "角色培养",
                 "关注前已发布", "摘要", "正文", LocalDateTime.now()));
-        when(users.following(eq("new-follower"), anyInt(), anyInt())).thenReturn(new PageResult<>(
-                List.of(new UserBriefDto(author, "作者", null, null)), new PageMeta(1, 50, 1, 1)));
+        when(users.followingIds(eq("new-follower"))).thenReturn(java.util.Set.of(author));
 
         assertThat(feed.findFollowingFeedByCursor("new-follower", null, 20).items())
                 .extracting(item -> item.id()).containsExactly(post.getId());
@@ -85,15 +84,13 @@ class FollowingRelationshipIntegrationTest {
                 .mapToObj(index -> posts.save(CommunityPost.publish(author, PostType.GUIDE, "角色培养",
                         "取关帖子" + index, "摘要", "正文", LocalDateTime.of(2026, 9, 21, 10, index))))
                 .toList();
-        when(users.following(eq(follower), anyInt(), anyInt())).thenReturn(new PageResult<>(
-                List.of(new UserBriefDto(author, "作者", null, null)), new PageMeta(1, 50, 1, 1)));
+        when(users.followingIds(eq(follower))).thenReturn(java.util.Set.of(author));
 
         var firstPage = feed.findFollowingFeedByCursor(follower, null, 2);
         assertThat(firstPage.items()).isNotEmpty();
         assertThat(firstPage.nextCursor()).isNotBlank();
 
-        when(users.following(eq(follower), anyInt(), anyInt())).thenReturn(new PageResult<>(
-                List.of(), new PageMeta(1, 50, 0, 0)));
+        when(users.followingIds(eq(follower))).thenReturn(java.util.Set.of());
 
         assertThat(feed.findFollowingFeedByCursor(follower, null, 20).items()).isEmpty();
         assertThat(feed.findFollowingFeedByCursor(follower, firstPage.nextCursor(), 20).items()).isEmpty();
@@ -107,8 +104,7 @@ class FollowingRelationshipIntegrationTest {
         String author = "restart-author";
         CommunityPost post = posts.save(CommunityPost.publish(author, PostType.GUIDE, "角色培养",
                 "重启后仍在", "摘要", "正文", LocalDateTime.now()));
-        when(users.following(eq(follower), anyInt(), anyInt())).thenReturn(new PageResult<>(
-                List.of(new UserBriefDto(author, "作者", null, null)), new PageMeta(1, 50, 1, 1)));
+        when(users.followingIds(eq(follower))).thenReturn(java.util.Set.of(author));
         timelines.clear(follower);
 
         assertThat(feed.findFollowingFeedByCursor(follower, null, 20).items())

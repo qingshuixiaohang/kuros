@@ -67,6 +67,12 @@ public class InternalUserController {
         return new ApiResponse<>(followService.find(userId, viewerId), null);
     }
 
+    @GetMapping("/{userId}/following-ids")
+    public ApiResponse<InternalUserService.FollowingIds> followingIds(
+            @PathVariable String userId, @RequestParam(required = false) String cursor) {
+        return new ApiResponse<>(internalUserService.findFollowingIds(userId, cursor), null);
+    }
+
     @GetMapping("/{userId}/following")
     public ApiResponse<List<UserBriefResponse>> following(
             @PathVariable String userId,

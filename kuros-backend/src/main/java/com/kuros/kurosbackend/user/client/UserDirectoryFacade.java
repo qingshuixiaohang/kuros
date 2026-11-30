@@ -110,6 +110,27 @@ public class UserDirectoryFacade {
         return data.get(0);
     }
 
+    public java.util.Set<String> followingIds(String userId) {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        String cursor = null;
+        do {
+            String current = cursor;
+            ApiResponse<UserDirectoryClient.FollowingIds> response = callDirectory(
+                    () -> client.followingIds(userId, current));
+            if (response == null || response.data() == null || response.data().items() == null) {
+                throw new ServiceUnavailableException("用户关注列表响应无效");
+            }
+            var page = response.data();
+            ids.addAll(page.items());
+            cursor = page.nextCursor();
+            if (cursor != null && (page.items().isEmpty() || !cursor.equals(page.items().getLast())
+                    || (current != null && cursor.compareTo(current) <= 0))) {
+                throw new ServiceUnavailableException("用户关注列表游标无效");
+            }
+        } while (cursor != null);
+        return ids;
+    }
+
     /**
      * 关注列表分页（个人中心用）：失败 → 503，目标用户不存在（服务端 404）→ 404。
      * 返回 PageResult 携带 meta（totalItems/totalPages），供 findOwn 直接组装分页视图。
@@ -123,7 +144,7 @@ public class UserDirectoryFacade {
         return toPage(callDirectory(() -> client.followers(userId, page, pageSize)));
     }
 
-    private ApiResponse<List<UserBriefDto>> callDirectory(Supplier<ApiResponse<List<UserBriefDto>>> call) {
+    private <T> ApiResponse<T> callDirectory(Supplier<ApiResponse<T>> call) {
         try {
             return call.get();
         } catch (FeignException.NotFound e) {
