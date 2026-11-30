@@ -44,6 +44,10 @@ public interface UserDirectoryClient {
     ApiResponse<FollowingIds> followingIds(@PathVariable("userId") String userId,
                                           @RequestParam(value = "cursor", required = false) String cursor);
 
+    @GetMapping("/internal/v1/users/{userId}/follower-ids")
+    ApiResponse<FollowingIds> followerIds(@PathVariable("userId") String userId,
+                                         @RequestParam(value = "cursor", required = false) String cursor);
+
     /** 某用户的关注列表（该用户关注了谁），分页。用户不存在 → 服务端 404。 */
     @GetMapping("/internal/v1/users/{userId}/following")
     ApiResponse<List<UserBriefDto>> following(

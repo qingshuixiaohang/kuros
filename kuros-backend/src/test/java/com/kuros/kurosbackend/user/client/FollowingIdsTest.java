@@ -25,6 +25,19 @@ class FollowingIdsTest {
     }
 
     @Test
+    void 逐批读取粉丝编号且失败时不返回部分粉丝() {
+        UserDirectoryClient client = mock(UserDirectoryClient.class);
+        UserDirectoryFacade facade = new UserDirectoryFacade(client);
+        when(client.followerIds("author", null)).thenReturn(new ApiResponse<>(
+                new UserDirectoryClient.FollowingIds(List.of("a", "b"), "b"), null));
+        when(client.followerIds("author", "b")).thenReturn(new ApiResponse<>(
+                new UserDirectoryClient.FollowingIds(List.of("c"), null), null));
+        assertThat(facade.followerIds("author")).containsExactlyInAnyOrder("a", "b", "c");
+        when(client.followerIds("author", "b")).thenThrow(new IllegalStateException("unavailable"));
+        assertThatThrownBy(() -> facade.followerIds("author")).isInstanceOf(ServiceUnavailableException.class);
+    }
+
+    @Test
     void 不接受无法推进的游标() {
         UserDirectoryClient client = mock(UserDirectoryClient.class);
         when(client.followingIds("reader", null)).thenReturn(new ApiResponse<>(

@@ -111,12 +111,20 @@ public class UserDirectoryFacade {
     }
 
     public java.util.Set<String> followingIds(String userId) {
+        return readIds(cursor -> client.followingIds(userId, cursor));
+    }
+
+    public java.util.Set<String> followerIds(String userId) {
+        return readIds(cursor -> client.followerIds(userId, cursor));
+    }
+
+    private java.util.Set<String> readIds(Function<String, ApiResponse<UserDirectoryClient.FollowingIds>> fetch) {
         java.util.Set<String> ids = new java.util.HashSet<>();
         String cursor = null;
         do {
             String current = cursor;
             ApiResponse<UserDirectoryClient.FollowingIds> response = callDirectory(
-                    () -> client.followingIds(userId, current));
+                    () -> fetch.apply(current));
             if (response == null || response.data() == null || response.data().items() == null) {
                 throw new ServiceUnavailableException("用户关注列表响应无效");
             }

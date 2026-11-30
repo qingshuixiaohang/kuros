@@ -17,6 +17,9 @@ public interface UserFollowRepository extends JpaRepository<UserFollow, UserFoll
     @org.springframework.data.jpa.repository.Query("select f.followedId from UserFollow f where f.followerId = :userId and (:after is null or f.followedId > :after) order by f.followedId")
     java.util.List<String> findFollowingIds(String userId, String after, Pageable pageable);
 
+    @org.springframework.data.jpa.repository.Query("select f.followerId from UserFollow f where f.followedId = :userId and (:after is null or f.followerId > :after) order by f.followerId")
+    java.util.List<String> findFollowerIds(String userId, String after, Pageable pageable);
+
     long countByFollowedId(String followedId);
 
     Page<UserFollow> findByFollowerIdOrderByCreatedAtDesc(String followerId, Pageable pageable);

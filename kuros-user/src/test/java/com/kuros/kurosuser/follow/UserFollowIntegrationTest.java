@@ -175,6 +175,45 @@ class UserFollowIntegrationTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(0)));
     }
 
+    @Test
+    void 内部粉丝编号跨批读取且不遗漏() throws Exception {
+        List<Object[]> users = new ArrayList<>();
+        List<Object[]> follows = new ArrayList<>();
+        for (int i = 0; i < 1001; i++) {
+            String id = String.format("fan-test-%04d", i);
+            users.add(new Object[]{id, "fan-phone-" + i, "fan-test"});
+            follows.add(new Object[]{id, SEED_USER_2});
+        }
+        jdbcTemplate.batchUpdate("INSERT INTO users (id,phone,nickname,status,role,created_at,updated_at) VALUES (?,?,?,'NORMAL','USER',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", users);
+        jdbcTemplate.batchUpdate("INSERT INTO user_follows (follower_id,followed_id,created_at) VALUES (?,?,CURRENT_TIMESTAMP)", follows);
+        String path = "/internal/v1/users/" + SEED_USER_2 + "/follower-ids";
+        mockMvc.perform(get(path)).andExpect(status().isUnauthorized());
+        String first = mockMvc.perform(get(path).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andReturn().getResponse().getContentAsString();
+        String cursor1 = JsonPath.read(first, "$.data.nextCursor");
+        String second = mockMvc.perform(get(path).param("cursor", cursor1).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andReturn().getResponse().getContentAsString();
+        String third = mockMvc.perform(get(path).param("cursor", (String) JsonPath.read(second, "$.data.nextCursor"))
+                        .header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andReturn().getResponse().getContentAsString();
+        List<String> all = new ArrayList<>(JsonPath.read(first, "$.data.items"));
+        all.addAll(JsonPath.read(second, "$.data.items"));
+        all.addAll(JsonPath.read(third, "$.data.items"));
+        assertEquals(1001, new java.util.HashSet<>(all).size());
+        assertEquals("fan-test-0000", all.getFirst());
+        assertEquals("fan-test-1000", all.getLast());
+        jdbcTemplate.update("DELETE FROM user_follows WHERE follower_id = ? AND followed_id = ?", "fan-test-1000", SEED_USER_2);
+        mockMvc.perform(get(path).param("cursor", cursor1).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(500)))
+                .andExpect(jsonPath("$.data.nextCursor").doesNotExist());
+        jdbcTemplate.update("DELETE FROM user_follows WHERE followed_id = ?", SEED_USER_2);
+        mockMvc.perform(get(path).header(INTERNAL_TOKEN_HEADER, TEST_INTERNAL_TOKEN))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items", hasSize(0)));
+    }
+
     // ---- 公开关注链路 ----
 
     @Test

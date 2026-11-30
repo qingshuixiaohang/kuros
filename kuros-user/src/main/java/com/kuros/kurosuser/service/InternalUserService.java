@@ -70,6 +70,16 @@ public class InternalUserService {
         ensureUser(userId);
         int batchSize = 500;
         List<String> ids = followRepository.findFollowingIds(userId, cursor, PageRequest.of(0, batchSize + 1));
+        return idPage(ids, batchSize);
+    }
+
+    public FollowingIds findFollowerIds(String userId, String cursor) {
+        ensureUser(userId);
+        int batchSize = 500;
+        return idPage(followRepository.findFollowerIds(userId, cursor, PageRequest.of(0, batchSize + 1)), batchSize);
+    }
+
+    private FollowingIds idPage(List<String> ids, int batchSize) {
         boolean hasMore = ids.size() > batchSize;
         List<String> items = hasMore ? List.copyOf(ids.subList(0, batchSize)) : ids;
         return new FollowingIds(items, hasMore ? items.getLast() : null);
