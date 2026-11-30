@@ -4,6 +4,7 @@ import com.kuros.kurosbackend.search.PostIndexService;
 import com.kuros.kurosbackend.shared.exception.ResourceNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -37,11 +38,14 @@ public class PostCdcFailureService {
     private final JdbcTemplate jdbc;
     private final PostCdcHandler handler;
     private final PostIndexService postIndexService;
+    private final int recoveryBatchSize;
 
-    public PostCdcFailureService(JdbcTemplate jdbc, PostCdcHandler handler, PostIndexService postIndexService) {
+    public PostCdcFailureService(JdbcTemplate jdbc, PostCdcHandler handler, PostIndexService postIndexService,
+                                 @Value("${app.search.cdc.failure-recovery.batch-size:100}") int recoveryBatchSize) {
         this.jdbc = jdbc;
         this.handler = handler;
         this.postIndexService = postIndexService;
+        this.recoveryBatchSize = recoveryBatchSize;
     }
 
     /** 一条失败任务的视图，用于列表展示。 */
@@ -99,9 +103,10 @@ public class PostCdcFailureService {
         try {
             postIndexService.index(postId);
         } catch (Exception failure) {
-            // 重放本身失败：保持 PAUSED，更新时间以便下次再试；不置为已解决（避免误报成功）。
+            // 重放本身失败：保持 PAUSED，累计重试次数并更新时间以便下次再试；不置为已解决（避免误报成功）。
             log.error("CDC 失败任务重放仍失败，保持待重放: postId={}", postId, failure);
-            jdbc.update("update post_cdc_failures set updated_at = ? where post_id = ? and status = ?",
+            jdbc.update("update post_cdc_failures set reconsume_times = reconsume_times + 1, updated_at = ? "
+                            + "where post_id = ? and status = ?",
                     LocalDateTime.now(), postId, STATUS_PAUSED);
             throw failure;
         }
@@ -109,5 +114,48 @@ public class PostCdcFailureService {
                 STATUS_RESOLVED, LocalDateTime.now(), postId, STATUS_PAUSED);
         log.info("CDC 失败任务已重放解决: postId={}", postId);
         return true;
+    }
+
+    /**
+     * 定时补偿扫描：对处于 {@code PAUSED} 的失败任务逐条重放，按当前数据库状态修正索引。
+     *
+     * <p>每轮按 {@code updated_at} 取一批（上限 {@link #recoveryBatchSize}），逐条调用 {@link #replay}：
+     * 重放成功的行由 replay 置为 {@code RESOLVED}；重放仍失败的行保持 {@code PAUSED}，
+     * 累计重试次数以便观测——重试节奏由定时任务周期本身节流，避免每轮无意义重复打爆 ES。
+     *
+     * <p>**扫描本身失败不抛出**：DB/ES 故障等异常只记日志，避免异常冒泡打挂调度线程、影响其他定时任务；
+     * 未处理的行留待下轮再试。定时调度入口由 {@link PostCdcFailureRecoveryJob} 承担，本方法只做补偿逻辑、可被直接调用。
+     *
+     * <p>幂等：只拾取 {@code PAUSED} 行，已 {@code RESOLVED} 的行不再处理；{@link #replay} 本身也以
+     * {@code status = PAUSED} 为前置条件，重复重放同一 postId 不会二次置状态或产生副作用。
+     *
+     * @return 本轮重放成功的任务数
+     */
+    public int recoverPaused() {
+        List<String> postIds;
+        try {
+            postIds = jdbc.query("select post_id from post_cdc_failures where status = ? order by updated_at limit ?",
+                    (rs, row) -> rs.getString(1), STATUS_PAUSED, recoveryBatchSize);
+        } catch (RuntimeException scanFailure) {
+            // 扫描失败（如 DB 不可用）：只记日志，不抛出，不影响其他定时任务；下轮再试。
+            log.error("CDC 失败任务定时补偿扫描失败", scanFailure);
+            return 0;
+        }
+        if (postIds.isEmpty()) {
+            return 0;
+        }
+
+        int resolved = 0;
+        for (String postId : postIds) {
+            try {
+                replay(postId);
+                resolved++;
+            } catch (RuntimeException replayFailure) {
+                // 单行重放失败：replay 已保持 PAUSED 并累计重试次数、记日志，这里消化异常继续处理其余行。
+                log.warn("CDC 失败任务定时补偿重放未成功，保持待重放: postId={}", postId, replayFailure);
+            }
+        }
+        log.info("CDC 失败任务定时补偿完成：扫描={} 已解决={}", postIds.size(), resolved);
+        return resolved;
     }
 }
