@@ -137,7 +137,7 @@ public class CommunityPostService {
         return findPublishedById(id, false);
     }
 
-    PostDetailResponse findPublishedByIdForUpdate(String id) {
+    PostDetailResponse findPublishedByIdForWrite(String id) {
         return findPublishedById(id, true);
     }
 
@@ -161,7 +161,7 @@ public class CommunityPostService {
             // 详情单帖：批量接口取单元素（内部契约只有 batch，无需为单查扩面）
             return toContent(detail, userDirectory.findAuthors(List.of(detail.post().getAuthorId())));
         };
-        // 编辑事务尚未提交，既不能读取旧缓存，也不能将未提交的内容写入缓存。
+        // 发帖或编辑事务尚未提交，既不能读取旧缓存，也不能将未提交的内容写入缓存。
         PostDetailContent content = bypassCache ? loadContent.get()
                 : twoLevelCache.get(CacheNames.POST_DETAIL, id, PostDetailContent.class, loadContent);
         if (content == null) {
