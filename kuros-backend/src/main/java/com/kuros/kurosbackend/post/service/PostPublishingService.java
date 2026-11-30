@@ -94,6 +94,9 @@ public class PostPublishingService {
             // 不直接调用 FeedTimelineStore 是因为：① 解耦 post 与 feed 模块；② 时序保证
             // （AFTER_COMMIT 确保帖子已落库，粉丝读 timeline 时 DB 可查）。
             eventPublisher.publishEvent(new PostPublishedEvent(saved.getId(), authorId, saved.getPublishedAt()));
+            // 版本栅栏（Issue #205）：新建帖尚无版本键，若不建立版本基线，后续读会因版本键缺失
+            // 被判为异常而永不回填。提交后失效一次，建立版本键基线（INCR 版本 + DEL 尚不存在的内容键）。
+            CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, saved.getId()));
             return postService.findPublishedByIdForWrite(saved.getId());
         });
     }

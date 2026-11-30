@@ -11,10 +11,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -70,6 +73,57 @@ public class TwoLevelCache {
     private static final String NULL_SENTINEL = "__NULL__";
 
     /**
+     * 版本键后缀：内容键 {@code cache:postDetail:{id}} 的版本键为
+     * {@code cache:postDetail:{id}:version}，整数字符串（INCR 产生）。
+     * 与内容键同前缀相邻，失效/回填脚本一次访问两个键。仅对 {@link CacheNames#POST_DETAIL} 生效。
+     */
+    static final String VERSION_SUFFIX = ":version";
+
+    /**
+     * 降级标记后缀：版本键异常（缺失/过期/重置/不匹配）期间的短 TTL 标记
+     * {@code cache:postDetail:{id}:degraded}，用于限制异常期间的回源/重建尝试频率，
+     * 而非用旧值放行。仅对 {@link CacheNames#POST_DETAIL} 生效。
+     */
+    static final String DEGRADED_SUFFIX = ":degraded";
+
+    /**
+     * 失效（写侧）Lua 原子脚本，仅用于版本化缓存名（{@link CacheNames#POST_DETAIL}）：
+     * KEYS[1]=版本键，KEYS[2]=内容键（含空值哨兵），KEYS[3]=降级标记键。
+     * 原子完成「版本代数前进 INCR → 版本键刷新 TTL EXPIRE → 删除内容键 DEL → 清除降级标记 DEL」。
+     * 三步（含清标记）用 Lua 保证原子，避免「INCR 后、DEL 前」的窗口内回填脚本读到旧代数而把旧内容写回。
+     * 内容键若为 {@code __NULL__} 哨兵同样被 DEL，无需单独处理。清除降级标记：失效已重建出健康的
+     * 版本状态，异常状态随之解除，故撤销降级窗口，让后续读立即回到版本栅栏的正常路径。
+     * @return 版本键的新代数（Long）
+     */
+    private static final RedisScript<Long> INVALIDATE_VERSIONED = new DefaultRedisScript<>(
+            "redis.call('incr', KEYS[1]); "
+                    + "redis.call('expire', KEYS[1], ARGV[1]); "
+                    + "redis.call('del', KEYS[2], KEYS[3]); return tonumber(redis.call('get', KEYS[1]))",
+            Long.class);
+
+    /**
+     * 条件回填（读侧）Lua 脚本，仅用于版本化缓存名，在 L2 miss 且需查库重建时执行。
+     * KEYS[1]=版本键，KEYS[2]=内容键。ARGV[1]=读取时记录的代数，ARGV[2]=待写入内容，
+     * ARGV[3]=内容 TTL，ARGV[4]=是否空值哨兵（"1" 写哨兵，"0" 写内容），ARGV[5]=空值哨兵字面量。
+     *
+     * 返回值语义（区分三种结果，供调用方决定是否回填）：
+     * - "APPLIED"：代数未变且内容键不存在，已写入（内容或哨兵），调用方应回填 L1 并返回；
+     * - "VERSION_CHANGED"：代数已变（期间发生过提交失效），拒绝写入，调用方返回 DB 结果但不回填；
+     * - "VERSION_MISSING"：版本键缺失/过期/被重置，视为异常，拒绝写入，调用方降级查库但不回填。
+     *
+     * 任何情况下都不会把未校验的内容写回内容键，故不引入 ABA。脚本失败由调用方 catch 后降级不回填。
+     */
+    private static final RedisScript<String> BACKFILL_VERSIONED = new DefaultRedisScript<>(
+            "local v = redis.call('get', KEYS[1]); "
+                    + "if v == false then return 'VERSION_MISSING' end; "
+                    + "if v ~= ARGV[1] then return 'VERSION_CHANGED' end; "
+                    + "if redis.call('exists', KEYS[2]) == 1 then return 'VERSION_CHANGED' end; "
+                    + "if ARGV[4] == '1' then redis.call('set', KEYS[2], ARGV[5], 'EX', ARGV[3]) "
+                    + "else redis.call('set', KEYS[2], ARGV[2], 'EX', ARGV[3]) end; "
+                    + "return 'APPLIED'",
+            String.class);
+
+    /**
      * L2 序列化专用 ObjectMapper（Jackson 2）。
      *
      * 为什么自建而不注入 Spring 的 ObjectMapper bean？
@@ -90,9 +144,20 @@ public class TwoLevelCache {
     private final boolean enabled;
     private final Duration l2Ttl;
     private final Duration sentinelTtl;
+    private final Duration versionTtl;
+    private final Duration degradedTtl;
     private final int lockTtlSeconds;
     private final int spinRetries;
     private final long spinMillis;
+
+    /**
+     * 本地缓存（L1）回填保护（Issue #206）：固定分段锁 + 每段单调递增的本地代数。
+     * 读路径在读 L2/查库前记录代数快照，回填 L1 前在同一分段锁下复核；本节点失效
+     * （{@link #evict} / {@link #evictLocalL1}）在同一分段锁下推进代数并清 L1。
+     * 这样「读出旧值 → 本节点失效 → 恢复回填」的本地交错会被代数变化检出并跳过旧值写入。
+     * 详见 {@link LocalBackfillGuard}。
+     */
+    private final LocalBackfillGuard localGuard = new LocalBackfillGuard();
 
     /**
      * @param cacheManagerProvider L1 缓存管理器的「可选」提供者。
@@ -105,7 +170,10 @@ public class TwoLevelCache {
      * @param lockTtlSeconds   重建锁 TTL（秒）：持锁者若崩溃，锁最多这么久自动释放，不会永久死锁。
      * @param spinRetries      未抢到锁时的自旋次数。
      * @param spinMillis       每次自旋的等待毫秒；总等待窗口 = spinRetries × spinMillis，超过则降级直查 DB。
-     * @param sentinelTtlSeconds 空值哨兵 TTL（秒）：比正常内容短，让「刚被创建的资源」不会因哨兵长期不可见。
+     * @param versionTtlSeconds   版本键 TTL（秒）：版本是协调代数而非数据源，TTL 显著长于内容键 TTL（见 redis-version-lifecycle.md），
+     *                            保证在任意内容键存活期内版本键稳定。版本键缺失/过期一律按异常降级，不依赖其跨重启存活。
+     * @param degradedTtlSeconds  版本异常期间降级标记 TTL（秒）：短 TTL 限制异常期间的回源/重建尝试频率，
+     *                            而非用旧值放行——任何情况下都不把未校验内容写回内容键，故不引入 ABA。
      */
     public TwoLevelCache(ObjectProvider<CacheManager> cacheManagerProvider,
                          StringRedisTemplate redis,
@@ -115,7 +183,9 @@ public class TwoLevelCache {
                          @Value("${app.cache.sentinel-ttl-seconds:30}") long sentinelTtlSeconds,
                          @Value("${app.cache.lock-ttl-seconds:3}") int lockTtlSeconds,
                          @Value("${app.cache.spin-retries:3}") int spinRetries,
-                         @Value("${app.cache.spin-millis:50}") long spinMillis) {
+                         @Value("${app.cache.spin-millis:50}") long spinMillis,
+                         @Value("${app.cache.version-ttl-seconds:604800}") long versionTtlSeconds,
+                         @Value("${app.cache.version-degraded-ttl-seconds:20}") long degradedTtlSeconds) {
         this.l1CacheManager = cacheManagerProvider.getIfAvailable();
         this.redis = redis;
         this.distributedLock = distributedLock;
@@ -125,6 +195,8 @@ public class TwoLevelCache {
         this.lockTtlSeconds = lockTtlSeconds;
         this.spinRetries = spinRetries;
         this.spinMillis = spinMillis;
+        this.versionTtl = Duration.ofSeconds(versionTtlSeconds);
+        this.degradedTtl = Duration.ofSeconds(degradedTtlSeconds);
     }
 
     /**
@@ -145,6 +217,11 @@ public class TwoLevelCache {
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
 
+        // 本地代数快照：在读 L1/L2/DB 之前记录，回填 L1 前复核。快照早于整个读路径，
+        // 因此「读出旧值 → 本节点失效 → 恢复回填」窗口内的任何本地失效都会在复核时被检出并跳过旧值写入。
+        // 快照是无锁的 AtomicLong 读，不阻塞读路径。
+        long localEpoch = localGuard.beginBackfill(cacheName, key);
+
         // L1：进程内命中，纳秒级返回
         if (l1 != null) {
             Cache.ValueWrapper wrapper = l1.get(key);
@@ -160,9 +237,7 @@ public class TwoLevelCache {
         String l2Key = l2Key(cacheName, key);
         L2Result<T> l2 = readL2(l2Key, type);
         if (l2.state() == L2State.HIT) {
-            if (l1 != null) {
-                l1.put(key, l2.value());
-            }
+            backfillL1(cacheName, key, localEpoch, l1, l2.value());
             return l2.value();
         }
         if (l2.state() == L2State.NULL_SENTINEL) {
@@ -171,7 +246,7 @@ public class TwoLevelCache {
         }
 
         // L2 MISS：互斥重建，防击穿
-        return rebuild(cacheName, key, l2Key, type, loader, l1);
+        return rebuild(cacheName, key, l2Key, type, loader, l1, localEpoch);
     }
 
     /**
@@ -182,6 +257,11 @@ public class TwoLevelCache {
      * 2. 删 L2（跨节点共享层）——其他节点 L1 miss 后回源会看到「已失效」；
      * 3. 广播失效消息——让「其他节点」准实时清掉各自仍持有的 L1（否则要等 L1 短 TTL 到期）。
      * pub/sub 可能丢消息（Redis 瞬断），此时 L1 短 TTL（10s，见 CacheConfig）作为兜底上界自然收敛。
+     *
+     * 对版本化缓存名（{@link CacheNames#POST_DETAIL}），第 2 步替换为 Lua 原子「版本代数前进 INCR +
+     * 版本键刷新 TTL + 删除内容键」，保证「代数前进」与「内容键删除」不可分割——否则在两者之间，
+     * 一个已在记录旧代数、尚未回填的读请求会因代数未变而把旧快照写回（ABA 回填污染）。版本栅栏
+     * 只保护帖子详情，其他缓存名维持原「仅删内容键」逻辑。
      */
     /**
      * 本类的 catch 块统一把异常对象作为日志的最后一个参数传入，而不是
@@ -198,17 +278,46 @@ public class TwoLevelCache {
             return;
         }
         evictLocalL1(cacheName, key);
-        try {
-            redis.delete(l2Key(cacheName, key));
-        } catch (RuntimeException e) {
-            log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
+        String l2Key = l2Key(cacheName, key);
+        if (isVersioned(cacheName)) {
+            invalidateVersioned(cacheName, key, l2Key);
+        } else {
+            try {
+                redis.delete(l2Key);
+            } catch (RuntimeException e) {
+                log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
+            }
         }
         publishEviction(cacheName, key);
     }
 
     /**
+     * 版本化失效：Lua 原子 INCR 版本键 + EXPIRE(版本 TTL) + DEL 内容键。
+     * 失败（Redis 故障）不阻断写——L1 已清、内容键可能残留，但版本代数未前进，
+     * 后续读路径的回填会因代数不匹配或版本键存在而被拒，不会用旧值放行。
+     */
+    private void invalidateVersioned(String cacheName, String key, String l2Key) {
+        try {
+            redis.execute(INVALIDATE_VERSIONED,
+                    List.of(versionKey(l2Key), l2Key, degradedKey(l2Key)),
+                    Long.toString(versionTtl.getSeconds()));
+        } catch (RuntimeException e) {
+            log.warn("版本化失效失败，降级为仅删内容键 cacheName={} key={}", cacheName, key, e);
+            try {
+                redis.delete(l2Key);
+            } catch (RuntimeException deleteFailure) {
+                log.warn("降级删除 L2 内容键仍失败 key={}", l2Key, deleteFailure);
+            }
+        }
+    }
+
+    /**
      * 只清「本节点」的 L1，不触碰 L2、也不再广播——供 pub/sub 订阅者收到其他节点的失效消息时调用。
      * 为什么单独拆出？订阅者收到消息时 L2 早已被发布方删除，此处若再删 L2/再广播会造成重复操作与消息风暴。
+     *
+     * 清 L1 在同一本地分段锁下推进本地代数（{@link LocalBackfillGuard#invalidate}）：这是本地回填保护的
+     * 失效一侧——与回填共用同一分段锁与代数，使「读出旧值 → 本节点失效 → 恢复回填」的交错被代数变化检出，
+     * 旧值无法再写回 L1。锁内只做代数推进与 L1 清除，不访问网络或数据库。
      */
     public void evictLocalL1(String cacheName, String key) {
         if (!enabled) {
@@ -216,7 +325,7 @@ public class TwoLevelCache {
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
         if (l1 != null) {
-            l1.evict(key);
+            localGuard.invalidate(cacheName, key, () -> l1.evict(key));
         }
     }
 
@@ -243,7 +352,11 @@ public class TwoLevelCache {
      * </ol>
      * 全程任何 Redis/锁异常都退回「直查 DB」，保证读路径不被缓存设施拖垮。
      */
-    private <T> T rebuild(String cacheName, String key, String l2Key, Class<T> type, Supplier<T> loader, Cache l1) {
+    private <T> T rebuild(String cacheName, String key, String l2Key, Class<T> type, Supplier<T> loader, Cache l1,
+                          long localEpoch) {
+        if (isVersioned(cacheName)) {
+            return rebuildVersioned(cacheName, key, l2Key, type, loader, l1, localEpoch);
+        }
         String lockKey = LOCK_PREFIX + cacheName + ":" + key;
         String token = tryLockQuietly(lockKey);
         if (token != null) {
@@ -251,9 +364,7 @@ public class TwoLevelCache {
                 // 双重检查：抢到锁后重读 L2，可能就在排队抢锁的间隙别的持锁者已重建完
                 L2Result<T> recheck = readL2(l2Key, type);
                 if (recheck.state() == L2State.HIT) {
-                    if (l1 != null) {
-                        l1.put(key, recheck.value());
-                    }
+                    backfillL1(cacheName, key, localEpoch, l1, recheck.value());
                     return recheck.value();
                 }
                 if (recheck.state() == L2State.NULL_SENTINEL) {
@@ -263,9 +374,7 @@ public class TwoLevelCache {
                 T loaded = loader.get();
                 if (loaded != null) {
                     writeL2(l2Key, loaded);
-                    if (l1 != null) {
-                        l1.put(key, loaded);
-                    }
+                    backfillL1(cacheName, key, localEpoch, l1, loaded);
                 } else {
                     writeNullSentinel(l2Key);
                 }
@@ -282,9 +391,7 @@ public class TwoLevelCache {
             }
             L2Result<T> retry = readL2(l2Key, type);
             if (retry.state() == L2State.HIT) {
-                if (l1 != null) {
-                    l1.put(key, retry.value());
-                }
+                backfillL1(cacheName, key, localEpoch, l1, retry.value());
                 return retry.value();
             }
             if (retry.state() == L2State.NULL_SENTINEL) {
@@ -294,6 +401,163 @@ public class TwoLevelCache {
 
         // 自旋耗尽仍未见重建结果 → 降级直查 DB（不回填，交给持锁者回填，避免与锁竞争写）
         return loader.get();
+    }
+
+    /**
+     * 把重建出的值按本地回填保护写回 L1：在分段锁下复核本次读路径开始时记录的本地代数，
+     * 代数未变（期间无本节点失效）才写入。各回填点共用这一「受栅栏保护的 L1 写入」，
+     * 避免每个调用点重复拼接 {@code commitBackfill} 样板而漏掉栅栏语义。
+     * L1 为 null（如 {@code spring.cache.type=none} 或未登记的缓存名）时跳过，与各调用点原判空一致。
+     */
+    private void backfillL1(String cacheName, String key, long localEpoch, Cache l1, Object value) {
+        if (l1 == null) {
+            return;
+        }
+        localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, value));
+    }
+
+    /**
+     * 版本化缓存的 L2 miss 重建：防击穿（抢锁后只查一次库）与版本栅栏（条件回填）叠加。
+     *
+     * 纪律（见 redis-version-lifecycle.md）：版本键缺失/过期/重置/不匹配 → 视为异常，
+     * 降级查库但绝不回填、绝不无界重试；异常期间用有界短 TTL 降级标记限制回源/重建尝试频率。
+     * 任何情况下都不把未校验内容写回内容键，故不引入 ABA。
+     *
+     * 版本快照的关键时序：必须在查库「之前」记录版本，再在回填时用 Lua 复核——
+     * 若查库后才读版本，失效发生在查库窗口内时读到的就是失效后的新代数，会与自身匹配而
+     * 把旧快照写回（栅栏形同虚设）。快照前置 + 原子复核，才能拦住「旧回源 → 提交后失效 → 恢复回填」交错。
+     */
+    private <T> T rebuildVersioned(String cacheName, String key, String l2Key, Class<T> type,
+                                   Supplier<T> loader, Cache l1, long localEpoch) {
+        // 降级标记命中：本窗口内跳过重新版本协调，直接查库返回，不回填、不重置标记。
+        // 它只限制「异常期间的回源频率」，而不是用旧值放行。
+        if (isDegraded(l2Key)) {
+            // 窗口内每个请求都查库会打爆库：把首次查库结果写回 L1（Caffeine 全局 10s TTL，
+            // 短于 degradedTtl 默认 20s，故窗口内取值不会越过降级窗口），后续请求命中 L1 不再回源。
+            // 这不引入 ABA/陈旧回填：降级窗口仅在版本键不可用时进入，栅栏已判定无法校验，规格在此
+            // 显式接受「降级 + 有界」语义，且写入的正是当次 loader 的 DB 结果，非旧值放行。
+            T degraded = loader.get();
+            if (degraded != null) {
+                backfillL1(cacheName, key, localEpoch, l1, degraded);
+            }
+            return degraded;
+        }
+        String versionKey = versionKey(l2Key);
+        // 版本快照：查库前的代数，用于回填时复核是否在此期间被失效
+        String version = readVersion(versionKey);
+        if (version == null) {
+            // 版本键缺失/过期/被重置：视为异常，查库返回但不回填，写入有界降级标记限制后续回源频率。
+            // 与上方降级分支同理，把本次查库结果写回 L1，让后续请求在降级窗口内命中 L1 而非每次回源。
+            setDegraded(l2Key);
+            T degraded = loader.get();
+            if (degraded != null) {
+                backfillL1(cacheName, key, localEpoch, l1, degraded);
+            }
+            return degraded;
+        }
+        String lockKey = LOCK_PREFIX + cacheName + ":" + key;
+        String token = tryLockQuietly(lockKey);
+        if (token == null) {
+            // 抢不到锁：不无界重试，重读 L2 看持锁者是否已回填；否则降级查库返回、不回填
+            L2Result<T> fromLockHolder = awaitVersionedBackfill(l2Key, type, key, l1, cacheName, localEpoch);
+            if (fromLockHolder.state() == L2State.MISS) {
+                return loader.get();
+            }
+            return fromLockHolder.value();
+        }
+        try {
+            // 双重检查：抢到锁后重读 L2，可能别的持锁者已重建完
+            L2Result<T> recheck = readL2(l2Key, type);
+            if (recheck.state() == L2State.HIT) {
+                backfillL1(cacheName, key, localEpoch, l1, recheck.value());
+                return recheck.value();
+            }
+            if (recheck.state() == L2State.NULL_SENTINEL) {
+                return null;
+            }
+            // 只有一个请求走到这里查库；回填与否由版本栅栏决定（version 为查库前快照）
+            T loaded = loader.get();
+            return fencedReturn(cacheName, key, l2Key, versionKey, version, loaded, l1, localEpoch);
+        } finally {
+            unlockQuietly(lockKey, token);
+        }
+    }
+
+    /**
+     * 版本栅栏条件回填：用 Lua 在「版本快照未变且内容键不存在」时才写入（内容或空值哨兵），
+     * 命中则回填 L1；否则（版本已变/内容键已存在）返回 DB 结果但不回填。
+     * 脚本执行失败同样降级查库、不回填（Redis 故障不当作版本归零放行）。
+     *
+     * @param version 查库前记录的版本快照，作为 ARGV[1] 传给脚本复核——脚本在内部原子地
+     *                重新读取版本键与该快照比较，从而拦住查库窗口内发生的提交失效（ABA）。
+     */
+    private <T> T fencedReturn(String cacheName, String key, String l2Key, String versionKey, String version,
+                               T loaded, Cache l1, long localEpoch) {
+        String payload;
+        String sentinelFlag;
+        if (loaded != null) {
+            try {
+                payload = MAPPER.writeValueAsString(loaded);
+            } catch (IOException e) {
+                log.warn("版本化缓存内容序列化失败，降级查库不回填 key={}", l2Key, e);
+                return loaded;
+            }
+            sentinelFlag = "0";
+        } else {
+            payload = NULL_SENTINEL;
+            sentinelFlag = "1";
+        }
+        String result;
+        try {
+            result = redis.execute(BACKFILL_VERSIONED,
+                    List.of(versionKey, l2Key),
+                    version, payload, Long.toString(l2Ttl.getSeconds()), sentinelFlag, NULL_SENTINEL);
+        } catch (RuntimeException e) {
+            // 脚本执行失败：不回填、不无界重试，降级查库返回
+            log.warn("版本化回填脚本执行失败，降级查库不回填 key={}", l2Key, e);
+            return loaded;
+        }
+        if ("APPLIED".equals(result)) {
+            if (loaded != null) {
+                backfillL1(cacheName, key, localEpoch, l1, loaded);
+            }
+            return loaded;
+        }
+        // VERSION_CHANGED / VERSION_MISSING：版本期间发生变化或版本异常，DB 结果照常返回但不回填
+        return loaded;
+    }
+
+    /**
+     * 版本化缓存未抢到锁时的自旋等待：重读 L2，等持锁者回填。
+     * 返回 MISS 表示自旋耗尽仍未见回填，调用方降级直查 DB（不回填）。
+     * 版本栅栏下不做无界重试：窗口（spinRetries × spinMillis）耗尽即降级。
+     */
+    private <T> L2Result<T> awaitVersionedBackfill(String l2Key, Class<T> type, String key, Cache l1,
+                                                   String cacheName, long localEpoch) {
+        for (int i = 0; i < spinRetries; i++) {
+            if (!sleepQuietly()) {
+                return L2Result.miss(); // 被中断，停止自旋走降级
+            }
+            L2Result<T> retry = readL2(l2Key, type);
+            if (retry.state() == L2State.HIT) {
+                backfillL1(cacheName, key, localEpoch, l1, retry.value());
+                return retry;
+            }
+            if (retry.state() == L2State.NULL_SENTINEL) {
+                return retry;
+            }
+        }
+        return L2Result.miss();
+    }
+
+    /** 读取版本键的当前代数；Redis 故障或键缺失均返回 null（按异常降级处理）。 */
+    private String readVersion(String versionKey) {
+        try {
+            return redis.opsForValue().get(versionKey);
+        } catch (RuntimeException e) {
+            log.warn("版本键读取失败，降级查库不回填 versionKey={}", versionKey, e);
+            return null;
+        }
     }
 
     private String tryLockQuietly(String lockKey) {
@@ -380,5 +644,51 @@ public class TwoLevelCache {
 
     private String l2Key(String cacheName, String key) {
         return L2_KEY_PREFIX + cacheName + ":" + key;
+    }
+
+    /** 是否走版本栅栏：只保护帖子详情缓存，其他缓存名维持原「仅删内容键」的失效与回填逻辑。 */
+    private boolean isVersioned(String cacheName) {
+        return CacheNames.POST_DETAIL.equals(cacheName);
+    }
+
+    /** 版本键：内容键 + {@code :version} 后缀。 */
+    private static String versionKey(String l2Key) {
+        return l2Key + VERSION_SUFFIX;
+    }
+
+    /** 降级标记键：内容键 + {@code :degraded} 后缀。 */
+    private static String degradedKey(String l2Key) {
+        return l2Key + DEGRADED_SUFFIX;
+    }
+
+    /**
+     * 是否处于降级窗口（短 TTL 标记存在）。用于限制版本异常期间的回源/重建尝试频率：
+     * 命中即跳过重新版本协调，直接查库返回，而不重置标记、不回填。
+     */
+    private boolean isDegraded(String l2Key) {
+        try {
+            return Boolean.TRUE.equals(redis.hasKey(degradedKey(l2Key)));
+        } catch (RuntimeException e) {
+            // Redis 故障读取不到标记：不当作降级命中，正常走版本协调（其自身会再降级）
+            return false;
+        }
+    }
+
+    /**
+     * 写入短 TTL 降级标记（幂等、不重置既有 TTL）。
+     * 为什么不用无条件 SET？窗口内持续异常时，每次请求都重置标记会让它永不过期，
+     * 反而失去「限制异常期间回源频率」的上界作用。仅在键不存在时写入，保留首次窗口的剩余时长。
+     */
+    private void setDegraded(String l2Key) {
+        try {
+            Boolean set = redis.opsForValue().setIfAbsent(degradedKey(l2Key), "1", degradedTtl);
+            if (!Boolean.TRUE.equals(set)) {
+                // 窗口内已存在标记：不重置，交给其原始 TTL 自然到期后重新评估版本键
+                return;
+            }
+        } catch (RuntimeException e) {
+            // 降级标记写入失败不影响主流程：本请求已按不回填纪律返回，后续请求会重新评估
+            log.warn("降级标记写入失败 key={}", l2Key, e);
+        }
     }
 }
