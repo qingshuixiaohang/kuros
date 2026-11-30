@@ -151,6 +151,15 @@ public class TwoLevelCache {
     private final long spinMillis;
 
     /**
+     * 本地缓存（L1）回填保护（Issue #206）：固定分段锁 + 每段单调递增的本地代数。
+     * 读路径在读 L2/查库前记录代数快照，回填 L1 前在同一分段锁下复核；本节点失效
+     * （{@link #evict} / {@link #evictLocalL1}）在同一分段锁下推进代数并清 L1。
+     * 这样「读出旧值 → 本节点失效 → 恢复回填」的本地交错会被代数变化检出并跳过旧值写入。
+     * 详见 {@link LocalBackfillGuard}。
+     */
+    private final LocalBackfillGuard localGuard = new LocalBackfillGuard();
+
+    /**
      * @param cacheManagerProvider L1 缓存管理器的「可选」提供者。
      *   为什么用 ObjectProvider 而不是直接注入 CacheManager？
      *   本项目 {@code @EnableCaching} 只挂在 CacheConfig 上，而 CacheConfig 是 {@code @ConditionalOnExpression(type != none)}。
@@ -208,6 +217,11 @@ public class TwoLevelCache {
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
 
+        // 本地代数快照：在读 L1/L2/DB 之前记录，回填 L1 前复核。快照早于整个读路径，
+        // 因此「读出旧值 → 本节点失效 → 恢复回填」窗口内的任何本地失效都会在复核时被检出并跳过旧值写入。
+        // 快照是无锁的 AtomicLong 读，不阻塞读路径。
+        long localEpoch = localGuard.beginBackfill(cacheName, key);
+
         // L1：进程内命中，纳秒级返回
         if (l1 != null) {
             Cache.ValueWrapper wrapper = l1.get(key);
@@ -224,7 +238,7 @@ public class TwoLevelCache {
         L2Result<T> l2 = readL2(l2Key, type);
         if (l2.state() == L2State.HIT) {
             if (l1 != null) {
-                l1.put(key, l2.value());
+                localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, l2.value()));
             }
             return l2.value();
         }
@@ -234,7 +248,7 @@ public class TwoLevelCache {
         }
 
         // L2 MISS：互斥重建，防击穿
-        return rebuild(cacheName, key, l2Key, type, loader, l1);
+        return rebuild(cacheName, key, l2Key, type, loader, l1, localEpoch);
     }
 
     /**
@@ -302,6 +316,10 @@ public class TwoLevelCache {
     /**
      * 只清「本节点」的 L1，不触碰 L2、也不再广播——供 pub/sub 订阅者收到其他节点的失效消息时调用。
      * 为什么单独拆出？订阅者收到消息时 L2 早已被发布方删除，此处若再删 L2/再广播会造成重复操作与消息风暴。
+     *
+     * 清 L1 在同一本地分段锁下推进本地代数（{@link LocalBackfillGuard#invalidate}）：这是本地回填保护的
+     * 失效一侧——与回填共用同一分段锁与代数，使「读出旧值 → 本节点失效 → 恢复回填」的交错被代数变化检出，
+     * 旧值无法再写回 L1。锁内只做代数推进与 L1 清除，不访问网络或数据库。
      */
     public void evictLocalL1(String cacheName, String key) {
         if (!enabled) {
@@ -309,7 +327,7 @@ public class TwoLevelCache {
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
         if (l1 != null) {
-            l1.evict(key);
+            localGuard.invalidate(cacheName, key, () -> l1.evict(key));
         }
     }
 
@@ -336,9 +354,10 @@ public class TwoLevelCache {
      * </ol>
      * 全程任何 Redis/锁异常都退回「直查 DB」，保证读路径不被缓存设施拖垮。
      */
-    private <T> T rebuild(String cacheName, String key, String l2Key, Class<T> type, Supplier<T> loader, Cache l1) {
+    private <T> T rebuild(String cacheName, String key, String l2Key, Class<T> type, Supplier<T> loader, Cache l1,
+                          long localEpoch) {
         if (isVersioned(cacheName)) {
-            return rebuildVersioned(cacheName, key, l2Key, type, loader, l1);
+            return rebuildVersioned(cacheName, key, l2Key, type, loader, l1, localEpoch);
         }
         String lockKey = LOCK_PREFIX + cacheName + ":" + key;
         String token = tryLockQuietly(lockKey);
@@ -348,7 +367,7 @@ public class TwoLevelCache {
                 L2Result<T> recheck = readL2(l2Key, type);
                 if (recheck.state() == L2State.HIT) {
                     if (l1 != null) {
-                        l1.put(key, recheck.value());
+                        localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, recheck.value()));
                     }
                     return recheck.value();
                 }
@@ -360,7 +379,7 @@ public class TwoLevelCache {
                 if (loaded != null) {
                     writeL2(l2Key, loaded);
                     if (l1 != null) {
-                        l1.put(key, loaded);
+                        localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, loaded));
                     }
                 } else {
                     writeNullSentinel(l2Key);
@@ -379,7 +398,7 @@ public class TwoLevelCache {
             L2Result<T> retry = readL2(l2Key, type);
             if (retry.state() == L2State.HIT) {
                 if (l1 != null) {
-                    l1.put(key, retry.value());
+                    localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, retry.value()));
                 }
                 return retry.value();
             }
@@ -404,7 +423,7 @@ public class TwoLevelCache {
      * 把旧快照写回（栅栏形同虚设）。快照前置 + 原子复核，才能拦住「旧回源 → 提交后失效 → 恢复回填」交错。
      */
     private <T> T rebuildVersioned(String cacheName, String key, String l2Key, Class<T> type,
-                                   Supplier<T> loader, Cache l1) {
+                                   Supplier<T> loader, Cache l1, long localEpoch) {
         // 降级标记命中：本窗口内跳过重新版本协调，直接查库返回，不回填、不重置标记。
         // 它只限制「异常期间的回源频率」，而不是用旧值放行。
         if (isDegraded(l2Key)) {
@@ -422,7 +441,7 @@ public class TwoLevelCache {
         String token = tryLockQuietly(lockKey);
         if (token == null) {
             // 抢不到锁：不无界重试，重读 L2 看持锁者是否已回填；否则降级查库返回、不回填
-            L2Result<T> fromLockHolder = awaitVersionedBackfill(l2Key, type, key, l1);
+            L2Result<T> fromLockHolder = awaitVersionedBackfill(l2Key, type, key, l1, cacheName, localEpoch);
             if (fromLockHolder.state() == L2State.MISS) {
                 return loader.get();
             }
@@ -433,7 +452,7 @@ public class TwoLevelCache {
             L2Result<T> recheck = readL2(l2Key, type);
             if (recheck.state() == L2State.HIT) {
                 if (l1 != null) {
-                    l1.put(key, recheck.value());
+                    localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, recheck.value()));
                 }
                 return recheck.value();
             }
@@ -442,7 +461,7 @@ public class TwoLevelCache {
             }
             // 只有一个请求走到这里查库；回填与否由版本栅栏决定（version 为查库前快照）
             T loaded = loader.get();
-            return fencedReturn(key, l2Key, versionKey, version, loaded, l1);
+            return fencedReturn(cacheName, key, l2Key, versionKey, version, loaded, l1, localEpoch);
         } finally {
             unlockQuietly(lockKey, token);
         }
@@ -456,7 +475,8 @@ public class TwoLevelCache {
      * @param version 查库前记录的版本快照，作为 ARGV[1] 传给脚本复核——脚本在内部原子地
      *                重新读取版本键与该快照比较，从而拦住查库窗口内发生的提交失效（ABA）。
      */
-    private <T> T fencedReturn(String key, String l2Key, String versionKey, String version, T loaded, Cache l1) {
+    private <T> T fencedReturn(String cacheName, String key, String l2Key, String versionKey, String version,
+                               T loaded, Cache l1, long localEpoch) {
         String payload;
         String sentinelFlag;
         if (loaded != null) {
@@ -483,7 +503,7 @@ public class TwoLevelCache {
         }
         if ("APPLIED".equals(result)) {
             if (loaded != null && l1 != null) {
-                l1.put(key, loaded);
+                localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, loaded));
             }
             return loaded;
         }
@@ -496,7 +516,8 @@ public class TwoLevelCache {
      * 返回 MISS 表示自旋耗尽仍未见回填，调用方降级直查 DB（不回填）。
      * 版本栅栏下不做无界重试：窗口（spinRetries × spinMillis）耗尽即降级。
      */
-    private <T> L2Result<T> awaitVersionedBackfill(String l2Key, Class<T> type, String key, Cache l1) {
+    private <T> L2Result<T> awaitVersionedBackfill(String l2Key, Class<T> type, String key, Cache l1,
+                                                   String cacheName, long localEpoch) {
         for (int i = 0; i < spinRetries; i++) {
             if (!sleepQuietly()) {
                 return L2Result.miss(); // 被中断，停止自旋走降级
@@ -504,7 +525,7 @@ public class TwoLevelCache {
             L2Result<T> retry = readL2(l2Key, type);
             if (retry.state() == L2State.HIT) {
                 if (l1 != null) {
-                    l1.put(key, retry.value());
+                    localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, retry.value()));
                 }
                 return retry;
             }
