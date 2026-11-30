@@ -105,6 +105,8 @@ class PostIndexServiceIntegrationTest {
     @Autowired ContentTagRepository tagRepository;
     @Autowired JdbcTemplate jdbcTemplate;
     @Autowired SearchQueryService searchQueryService;
+    @Autowired com.kuros.kurosbackend.search.cdc.PostCdcFailureService cdcFailureService;
+    @Autowired com.kuros.kurosbackend.search.cdc.PostCdcHandler cdcHandler;
 
     @BeforeEach
     void setUp() {
@@ -116,6 +118,7 @@ class PostIndexServiceIntegrationTest {
         jdbcTemplate.update("DELETE FROM post_likes");
         jdbcTemplate.update("DELETE FROM post_favorites");
         postRepository.deleteAll();
+        jdbcTemplate.update("DELETE FROM post_cdc_failures");
         // ES 清理：删掉可能残留的版本索引 + 别名，让每个用例从「无索引」冷态开始（ensureAlias 会重建 v1）
         wipeSearchIndices();
     }
@@ -265,6 +268,101 @@ class PostIndexServiceIntegrationTest {
         assertThat(result.items()).isEmpty();
         assertThat(result.hasMore()).isFalse();
         assertThat(result.nextCursor()).isNull();
+    }
+
+    /**
+     * CDC 失败重放按当前 DB 状态修正索引（Issue #208）：失败记录重放后，索引文档与当前标题一致，任务置为已解决。
+     * 覆盖真实链路：记录失败（经 PostCdcHandler.affectedPostIds）→ 改 DB → 重放 → 索引回到当前态。
+     */
+    @Test
+    void CDC失败重放按当前数据库状态修正索引() {
+        String postId = seedPost("旧标题", "正文", List.of("重放"), 0, 0);
+        postIndexService.index(postId);
+        postIndexService.refresh();
+        assertThat(postIndexService.findById(postId).orElseThrow().getTitle()).isEqualTo("旧标题");
+
+        // 记录该帖的 CDC 失败任务（模拟之前索引处理失败已落库）
+        var msg = new com.kuros.kurosbackend.search.cdc.FlatMessage(
+                "kuros", "posts", "UPDATE", List.of(java.util.Map.of("id", postId)));
+        cdcFailureService.recordFailure(msg, "IllegalStateException", 3);
+        assertThat(cdcFailureService.pendingFailures()).extracting("postId").contains(postId);
+
+        // 失败期间帖子被编辑（DB 当前态已变）→ 重放应按当前态修正
+        jdbcTemplate.update("UPDATE posts SET title = ? WHERE id = ?", "新标题", postId);
+        cdcFailureService.replay(postId);
+        postIndexService.refresh();
+
+        assertThat(postIndexService.findById(postId).orElseThrow().getTitle())
+                .as("重放应反映当前 DB 状态").isEqualTo("新标题");
+        assertThat(cdcFailureService.pendingFailures()).extracting("postId").doesNotContain(postId);
+    }
+
+    /**
+     * 重放时数据库中已不存在的文档从索引移除（Issue #208，已确认决策）：
+     * 帖子在失败期间被物理删除，重放的回源兜底删除 ES 孤儿文档。
+     */
+    @Test
+    void CDC失败重放时数据库不存在的文档从索引移除() {
+        String postId = seedPost("将删除", "正文", List.of("删除"), 0, 0);
+        postIndexService.index(postId);
+        postIndexService.refresh();
+        assertThat(postIndexService.findById(postId)).isPresent();
+
+        // 记录失败任务后，帖子在失败期间被物理删除
+        var msg = new com.kuros.kurosbackend.search.cdc.FlatMessage(
+                "kuros", "posts", "UPDATE", List.of(java.util.Map.of("id", postId)));
+        cdcFailureService.recordFailure(msg, "IllegalStateException", 3);
+        jdbcTemplate.update("DELETE FROM post_tags WHERE post_id = ?", postId);
+        postRepository.deleteById(postId);
+
+        cdcFailureService.replay(postId);
+        postIndexService.refresh();
+
+        assertThat(postIndexService.findById(postId))
+                .as("重放时 DB 不存在 → 从索引移除").isEmpty();
+        assertThat(countAll()).isZero();
+        assertThat(cdcFailureService.pendingFailures()).extracting("postId").doesNotContain(postId);
+    }
+
+    /**
+     * 重放幂等（Issue #208）：重复重放同一已解决任务抛资源不存在；连续重放同一帖只覆盖写、不产生副本。
+     */
+    @Test
+    void CDC失败重放幂等不产生副本() {
+        String postId = seedPost("幂等重放", "正文", List.of("幂等"), 0, 0);
+        postIndexService.index(postId);
+        var msg = new com.kuros.kurosbackend.search.cdc.FlatMessage(
+                "kuros", "posts", "UPDATE", List.of(java.util.Map.of("id", postId)));
+        cdcFailureService.recordFailure(msg, "IllegalStateException", 3);
+
+        cdcFailureService.replay(postId);
+        postIndexService.refresh();
+        assertThat(countAll()).isEqualTo(1L);
+
+        // 重新记录（模拟再次失败）后重复重放：index 覆盖写，仍只有 1 篇
+        cdcFailureService.recordFailure(msg, "IllegalStateException", 3);
+        cdcFailureService.replay(postId);
+        // 已解决，再次重放应抛资源不存在（不重复索引）
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> cdcFailureService.replay(postId))
+                .isInstanceOf(com.kuros.kurosbackend.shared.exception.ResourceNotFoundException.class);
+        postIndexService.refresh();
+
+        assertThat(countAll()).as("重放幂等：不产生副本").isEqualTo(1L);
+        assertThat(postIndexService.findById(postId)).isPresent();
+    }
+
+    /** CDC 处理器真实分发 → 索引服务：一条 posts UPDATE 触发按当前态回源重组。 */
+    @Test
+    void CDC处理器UPDATE触发回源重组到索引() {
+        String postId = seedPost("分发帖", "正文", List.of("分发"), 0, 0);
+        var msg = new com.kuros.kurosbackend.search.cdc.FlatMessage(
+                "kuros", "posts", "UPDATE", List.of(java.util.Map.of("id", postId)));
+
+        cdcHandler.handle(msg);
+        postIndexService.refresh();
+
+        assertThat(postIndexService.findById(postId)).isPresent();
+        assertThat(postIndexService.findById(postId).orElseThrow().getTitle()).isEqualTo("分发帖");
     }
 
     // ---- helpers ----
