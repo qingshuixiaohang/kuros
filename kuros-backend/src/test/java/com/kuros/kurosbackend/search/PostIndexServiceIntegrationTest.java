@@ -9,6 +9,8 @@ import com.kuros.kurosbackend.post.domain.PostType;
 import com.kuros.kurosbackend.post.repository.CommunityPostRepository;
 import com.kuros.kurosbackend.post.repository.ContentTagRepository;
 import com.kuros.kurosbackend.shared.api.CursorPageResult;
+import com.kuros.kurosbackend.search.cdc.FlatMessage;
+import com.kuros.kurosbackend.search.cdc.PostCdcHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -21,6 +23,7 @@ import org.springframework.data.elasticsearch.core.mapping.IndexCoordinates;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -31,9 +34,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
 
 /**
  * PostIndexService 回源组装 + 幂等 upsert 集成测试（切片 #14 se-03，S2 seam）。
@@ -101,7 +106,10 @@ class PostIndexServiceIntegrationTest {
     @Autowired PostIndexService postIndexService;
     @Autowired SearchIndexManager indexManager;
     @Autowired ElasticsearchOperations operations;
-    @Autowired CommunityPostRepository postRepository;
+    @MockitoSpyBean CommunityPostRepository postRepository;
+    @Autowired PostCdcHandler postCdcHandler;
+    @Autowired ReindexBarrier reindexBarrier;
+    @Autowired com.kuros.kurosbackend.shared.lock.DistributedLock distributedLock;
     @Autowired ContentTagRepository tagRepository;
     @Autowired JdbcTemplate jdbcTemplate;
     @Autowired SearchQueryService searchQueryService;
@@ -203,6 +211,108 @@ class PostIndexServiceIntegrationTest {
         assertThat(postIndexService.findById(a)).isPresent();
         assertThat(postIndexService.findById(b)).isPresent();
         assertThat(countAll()).isEqualTo(2L);
+    }
+
+    @Test
+    void 全量读取后CDC更新在切换别名后仍应保留() {
+        String postId = seedPost("旧标题", "正文", List.of(), 0, 0);
+        postIndexService.index(postId);
+
+        List<CommunityPost> snapshot = postRepository.findAllWithTags();
+        doAnswer(invocation -> {
+            jdbcTemplate.update("UPDATE posts SET title = ? WHERE id = ?", "新标题", postId);
+            postCdcHandler.handle(new FlatMessage("kuros", "posts", "UPDATE", List.of(Map.of("id", postId))));
+            assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v1");
+            assertThat(postIndexService.findById(postId).orElseThrow().getTitle()).isEqualTo("新标题");
+            return snapshot;
+        }).when(postRepository).findAllWithTags();
+
+        postIndexService.reindexAll();
+
+        assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v2");
+        assertThat(postIndexService.findById(postId).orElseThrow().getTitle())
+                .as("切换后应保留重建期间已处理的 CDC 更新")
+                .isEqualTo("新标题");
+    }
+
+    /**
+     * 多篇积压在切换后一并追平（Issue #209）：重建期间多篇帖子被更新，切换后所有暂存的 postId
+     * 都应重放到新索引，无遗漏。验证暂存清单的批量重放（非仅单篇）。
+     */
+    @Test
+    void 重建期间多篇更新切换后全部追平不遗漏() {
+        String a = seedPost("帖A旧", "正文A", List.of(), 0, 0);
+        String b = seedPost("帖B旧", "正文B", List.of(), 0, 0);
+        postIndexService.index(a);
+        postIndexService.index(b);
+        assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v1");
+
+        List<CommunityPost> snapshot = postRepository.findAllWithTags();
+        doAnswer(invocation -> {
+            jdbcTemplate.update("UPDATE posts SET title = ? WHERE id = ?", "帖A新", a);
+            jdbcTemplate.update("UPDATE posts SET title = ? WHERE id = ?", "帖B新", b);
+            postCdcHandler.handle(new FlatMessage("kuros", "posts", "UPDATE", List.of(Map.of("id", a))));
+            postCdcHandler.handle(new FlatMessage("kuros", "posts", "UPDATE", List.of(Map.of("id", b))));
+            return snapshot;
+        }).when(postRepository).findAllWithTags();
+
+        postIndexService.reindexAll();
+
+        assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v2");
+        postIndexService.refresh();
+        assertThat(postIndexService.findById(a).orElseThrow().getTitle())
+                .as("重建期间更新的帖子 A 切换后应保留").isEqualTo("帖A新");
+        assertThat(postIndexService.findById(b).orElseThrow().getTitle())
+                .as("重建期间更新的帖子 B 切换后应保留").isEqualTo("帖B新");
+    }
+
+    /**
+     * 跨实例排他（Issue #209）：另一实例持有排空锁时，本次重建应被拒绝（409），不排队等待。
+     *
+     * <p>用真实 DistributedLock 抢占排空锁（模拟另一实例正在重建），再触发 reindexAll，
+     * 应抛 ReindexConflictException（CODE_IN_PROGRESS），且排空标记未被本请求改动。
+     */
+    @Test
+    void 另一实例持锁时重建被拒跨实例排他() {
+        String postId = seedPost("占位帖", "正文", List.of(), 0, 0);
+        postIndexService.index(postId);
+        // 直接用底层锁抢占排空屏障键，模拟另一实例正持有重建锁
+        String held = distributedLock.tryLock(ReindexBarrier.LOCK_KEY, 60);
+        assertThat(held).as("前置：模拟另一实例已持有排空锁").isNotNull();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> postIndexService.reindexAll())
+                .isInstanceOf(ReindexConflictException.class)
+                .hasFieldOrPropertyWithValue("code", ReindexConflictException.CODE_IN_PROGRESS);
+
+        // 释放模拟锁，避免污染后续用例
+        distributedLock.unlock(ReindexBarrier.LOCK_KEY, held);
+    }
+
+    /**
+     * 重建失败恢复（Issue #209）：重建动作抛异常时，排空屏障被释放、消费恢复，
+     * 现有别名保持不变（不冒无锁切别名的风险）。
+     *
+     * <p>通过让 bulk 写入阶段（findAllWithTags）抛异常模拟重建中途失败。验证：
+     * 排空标记已清除（isDraining=false）、别名仍指向原索引（未切换）。
+     */
+    @Test
+    void 重建中途失败应释放屏障保持别名恢复消费() {
+        String postId = seedPost("失败帖", "正文", List.of(), 0, 0);
+        postIndexService.index(postId);
+        assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v1");
+
+        // 让全量回源阶段抛异常，模拟重建中途失败
+        doAnswer(invocation -> { throw new IllegalStateException("模拟重建写索引失败"); })
+                .when(postRepository).findAllWithTags();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> postIndexService.reindexAll())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("模拟重建写索引失败");
+
+        assertThat(reindexBarrier.isDraining())
+                .as("重建失败后排空屏障应已释放，消费恢复").isFalse();
+        // 别名保持原索引（v1），未切到 v2
+        assertThat(indexManager.resolveCurrentIndex()).contains("post_search_v1");
     }
 
     @Test
