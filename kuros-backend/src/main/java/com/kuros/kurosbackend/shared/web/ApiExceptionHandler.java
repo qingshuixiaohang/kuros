@@ -9,6 +9,7 @@ import com.kuros.kurosbackend.shared.exception.AuthRequestException;
 import com.kuros.kurosbackend.shared.exception.ForbiddenException;
 import com.kuros.kurosbackend.shared.exception.FileStorageException;
 import com.kuros.kurosbackend.shared.exception.ServiceUnavailableException;
+import com.kuros.kurosbackend.search.ReindexConflictException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -101,6 +102,14 @@ public class ApiExceptionHandler {
         // split-07：用户域数据迁出后的窗口期降级（详见异常类注释），
         // 前端据此识别“服务端能力暂不可用”并渲染降级提示，而非误报“用户不存在”
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorResponse(exception.getCode(), exception.getMessage(), null));
+    }
+
+    @ExceptionHandler(ReindexConflictException.class)
+    public ResponseEntity<ErrorResponse> reindexConflict(ReindexConflictException exception) {
+        // Issue #209：全量重建跨实例排他。409 表示「另一实例正在重建」或「本次租约失效需重试」，
+        // 非缺陷、有明确恢复路径（重试），区别于 500。
+        return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(new ErrorResponse(exception.getCode(), exception.getMessage(), null));
     }
 

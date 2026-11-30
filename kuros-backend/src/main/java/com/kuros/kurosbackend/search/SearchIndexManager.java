@@ -75,13 +75,37 @@ public class SearchIndexManager {
     }
 
     /**
+     * 零停机全量重建结果：文档数 + 别名是否已成功切换到新索引。
+     *
+     * <p>{@code switched=false} 表示别名切换失败或结果不确定，已保持现有别名——调用方
+     * （{@link ReindexBarrier}）据此决定是否重放暂存：未切换时暂存写入仍在旧索引上可读，
+     * 无需重放；已切换时暂存需在新索引上重放才不丢失。
+     *
+     * @param count   本次重建写入的文档数
+     * @param switched 别名是否已切换到新索引
+     */
+    public record ReindexResult(long count, boolean switched) { }
+
+    /**
      * 零停机全量重建：建 {@code v{n+1}} → 由 {@code writer} 把全量文档 bulk 写入新索引 →
      * 原子切别名（remove 旧 + add 新，ES 在单次 _aliases 调用内原子生效）→ 删旧索引。
      *
+     * <p>切换失败处理（Issue #209）：ES 的 {@code _aliases} 调用本身原子（要么全生效、要么全不生效），
+     * 但客户端超时等场景下「调用抛异常但实际已生效」的结果<b>不确定</b>。此时不直接上抛，而是先确认
+     * 实际别名（{@link #resolveCurrentIndex()}）再决策：
+     * <ul>
+     *   <li>已指向新索引 → 视为切换成功（异常是 spurious），正常返回 {@code switched=true}。</li>
+     *   <li>仍指向旧索引 → 切换失败，保持现有别名，返回 {@code switched=false}，旧索引照常可读。</li>
+     *   <li>连确认都失败（ES 不可达）→ 结果无法判定，保守保持现有别名，返回 {@code switched=false}，
+     *       由上层恢复消费、暂存交由消费积压兜底。</li>
+     * </ul>
+     * 三种情形都不上抛切换异常——切别名失败不是致命错误，保持现有别名、恢复消费即可，
+     * 由运维排查后重试重建。
+     *
      * @param writer 接收新索引坐标、执行 bulk 写入、返回写入文档数（由 {@link PostIndexService} 提供回源组装逻辑）
-     * @return 本次重建索引的文档数
+     * @return 重建结果（文档数 + 是否已切换）
      */
-    long reindex(Function<IndexCoordinates, Long> writer) {
+    public ReindexResult reindex(Function<IndexCoordinates, Long> writer) {
         String oldIndex = resolveCurrentIndex().orElse(null);
         int nextVersion = (oldIndex == null ? 0 : parseVersion(oldIndex)) + 1;
         String newIndex = INDEX_PREFIX + nextVersion;
@@ -90,12 +114,36 @@ public class SearchIndexManager {
         long count = writer.apply(IndexCoordinates.of(newIndex));
         // 刷新使新索引文档立即可搜，再切别名——否则切完瞬间搜索命中尚未 refresh 的新索引会短暂少结果
         operations.indexOps(IndexCoordinates.of(newIndex)).refresh();
-        switchAlias(oldIndex, newIndex);
-        if (oldIndex != null) {
+
+        boolean switched = switchAliasConfirmed(oldIndex, newIndex);
+        if (switched && oldIndex != null) {
             deleteIndex(oldIndex);
         }
-        log.info("搜索索引全量重建完成：{} -> {}，共 {} 篇", oldIndex, newIndex, count);
-        return count;
+        log.info("搜索索引全量重建完成：{} -> {}，共 {} 篇，切换={}", oldIndex, newIndex, count, switched);
+        return new ReindexResult(count, switched);
+    }
+
+    /**
+     * 切别名并确认结果：原子切换后若调用异常，确认实际别名再决定是否视为成功。
+     *
+     * @return true=别名已指向新索引；false=切换失败或结果不确定，保持旧索引
+     */
+    private boolean switchAliasConfirmed(String oldIndex, String newIndex) {
+        try {
+            switchAlias(oldIndex, newIndex);
+            return true;
+        } catch (RuntimeException switchFailure) {
+            // 结果不确定：先确认实际别名，再决定恢复、补偿或重试（已确认决策）。
+            Optional<String> actual = resolveCurrentIndex();
+            if (actual.isPresent() && actual.get().equals(newIndex)) {
+                // 异常是 spurious，ES 实际已切换成功。
+                log.warn("切别名调用异常但实际已切换到 {}，视为成功：{}", newIndex, switchFailure.toString());
+                return true;
+            }
+            log.error("切别名失败且未切换到新索引（保持现有别名 {}）：{}",
+                    actual.orElse("(别名不存在)"), switchFailure.toString());
+            return false;
+        }
     }
 
     /** 解析别名当前指向的真实索引（{@code post_search_v{n}}）；别名不存在返回 empty。 */

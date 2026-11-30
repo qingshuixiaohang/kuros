@@ -39,15 +39,18 @@ public class PostIndexService {
     private final UserDirectoryFacade userDirectory;
     private final ElasticsearchOperations operations;
     private final SearchIndexManager indexManager;
+    private final ReindexBarrier reindexBarrier;
 
     public PostIndexService(CommunityPostRepository postRepository,
                             UserDirectoryFacade userDirectory,
                             ElasticsearchOperations operations,
-                            SearchIndexManager indexManager) {
+                            SearchIndexManager indexManager,
+                            ReindexBarrier reindexBarrier) {
         this.postRepository = postRepository;
         this.userDirectory = userDirectory;
         this.operations = operations;
         this.indexManager = indexManager;
+        this.reindexBarrier = reindexBarrier;
     }
 
     /**
@@ -59,6 +62,9 @@ public class PostIndexService {
      */
     public void index(String postId) {
         indexManager.ensureAlias();
+        // 重建排空期间：本更新写入的是旧索引，搜索仍可读（短暂变旧可接受）。把 postId 记入暂存清单，
+        // 待重建切换别名后在新索引上重放，保证已消费的更新不丢失（Issue #209 排空屏障核心）。
+        reindexBarrier.recordPending(postId);
         Optional<CommunityPost> found = postRepository.findByIdWithTags(postId);
         if (found.isEmpty()) {
             // 回源查不到 = 已被物理删除（或从未存在）→ 兜底删 ES 文档
@@ -79,23 +85,43 @@ public class PostIndexService {
 
     /**
      * 全量重建索引（零停机，运维经 {@code POST /api/v1/admin/search/reindex} 触发）。
-     * 由 {@link SearchIndexManager} 建 v{n+1} → 本方法把全量帖子 bulk 写入新索引 → 原子切别名 → 删旧索引。
+     *
+     * <p>包揽排空屏障全生命周期（Issue #209）：经 {@link ReindexBarrier#runReindex} 获取跨实例排空锁、
+     * 竖起排空屏障 → 由 {@link SearchIndexManager} 建 v{n+1} → 本方法把全量帖子 bulk 写入新索引 →
+     * 原子切别名 → 切换成功后在新索引上重放排空期间暂存的更新 → 释放屏障恢复消费。
+     *
+     * <p>切换失败（保持旧别名）时不重放暂存：暂存写入本就在旧索引上可读，消费恢复后随积压追平。
      *
      * @return 本次重建索引的文档数
      */
     public long reindexAll() {
-        return indexManager.reindex(newIndex -> {
-            List<CommunityPost> posts = postRepository.findAllWithTags();
-            // 作者名批量查（一次 Feign），避免逐帖 N 次往返；Feign 失败降级为空 map → 占位昵称
-            Set<String> authorIds = posts.stream().map(CommunityPost::getAuthorId).collect(Collectors.toSet());
-            Map<String, UserBriefDto> authors = userDirectory.findAuthors(authorIds);
-            List<PostSearchDoc> docs = posts.stream().map(post -> assemble(post, authors)).toList();
-            if (!docs.isEmpty()) {
-                // 必须显式写新版本索引坐标（而非别名）——否则 bulk 会命中别名当前指向的旧索引
-                operations.save(docs, newIndex);
-            }
-            return (long) docs.size();
-        });
+        // 重建动作：建新索引、bulk 写入、切别名，返回 ReindexResult（含是否已切换）
+        SearchIndexManager.ReindexResult result = reindexBarrier.runReindex(
+                () -> indexManager.reindex(this::bulkWriteIndex),
+                // 仅当别名已切换到新索引时重放暂存；切换失败保持旧索引，暂存交由消费积压追平
+                SearchIndexManager.ReindexResult::switched,
+                // 重放暂存：切换成功后在新索引上重放排空期间暂存的更新
+                this::index);
+        return result.count();
+    }
+
+    /**
+     * 全量回源组装并 bulk 写入新索引坐标（供 {@link SearchIndexManager#reindex} 的 writer 调用）。
+     *
+     * <p>必须显式写新版本索引坐标（而非别名）——否则 bulk 会命中别名当前指向的旧索引。
+     *
+     * @return 写入的文档数
+     */
+    private Long bulkWriteIndex(IndexCoordinates newIndex) {
+        List<CommunityPost> posts = postRepository.findAllWithTags();
+        // 作者名批量查（一次 Feign），避免逐帖 N 次往返；Feign 失败降级为空 map → 占位昵称
+        Set<String> authorIds = posts.stream().map(CommunityPost::getAuthorId).collect(Collectors.toSet());
+        Map<String, UserBriefDto> authors = userDirectory.findAuthors(authorIds);
+        List<PostSearchDoc> docs = posts.stream().map(post -> assemble(post, authors)).toList();
+        if (!docs.isEmpty()) {
+            operations.save(docs, newIndex);
+        }
+        return (long) docs.size();
     }
 
     /**

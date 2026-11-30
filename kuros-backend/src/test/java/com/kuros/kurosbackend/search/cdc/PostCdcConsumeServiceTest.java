@@ -1,5 +1,6 @@
 package com.kuros.kurosbackend.search.cdc;
 
+import com.kuros.kurosbackend.search.ReindexBarrier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -17,6 +18,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * CDC 消费决策服务单测（Issue #208，失败记录与重放）：验证「失败消息不得被静默确认」的核心判定逻辑。
@@ -43,12 +45,16 @@ class PostCdcConsumeServiceTest {
     @Mock
     PostCdcFailureService failureService;
 
+    @Mock
+    ReindexBarrier reindexBarrier;
+
     PostCdcConsumeService consumeService;
 
     @BeforeEach
     void setUp() {
         // 显式注入上限，避免 @Value 在纯单测中无法装配
-        consumeService = new PostCdcConsumeService(handler, failureService, MAX_RECONSUME);
+        consumeService = new PostCdcConsumeService(handler, failureService, reindexBarrier, MAX_RECONSUME);
+        // 默认非排空：Mockito mock 的 boolean 默认返回 false，无需 stub。
     }
 
     private FlatMessage message() {
@@ -111,5 +117,20 @@ class PostCdcConsumeServiceTest {
         ConsumeStatus status = consumeService.consume(message(), MAX_RECONSUME);
 
         assertThat(status).as("记录失败失败时不得确认，应继续挂起重试").isEqualTo(ConsumeStatus.SUSPEND);
+    }
+
+    /**
+     * 重建排空期间（Issue #209）：不消费、不确认，返回挂起（SUSPEND）——
+     * 让消息留在队列积压，待重建切换后恢复消费追平，避免排空期间更新写入旧索引。
+     */
+    @Test
+    void 重建排空期间挂起不消费不确认() {
+        when(reindexBarrier.isDraining()).thenReturn(true);
+
+        ConsumeStatus status = consumeService.consume(message(), 0);
+
+        assertThat(status).as("排空期间应挂起，不消费不确认").isEqualTo(ConsumeStatus.SUSPEND);
+        verify(handler, never()).handle(any(FlatMessage.class));
+        verify(failureService, never()).recordFailure(any(), anyString(), anyInt());
     }
 }

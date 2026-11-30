@@ -1,5 +1,6 @@
 package com.kuros.kurosbackend.search.cdc;
 
+import com.kuros.kurosbackend.search.ReindexBarrier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,6 +31,10 @@ import java.util.Map;
  *
  * <p>反序列化失败（消息体非法 JSON）不经过本方法——那时还没有 {@link FlatMessage} 可传，
  * 由监听器直接返回挂起（见 {@code PostCdcStreamConfig}），同样不得静默确认。
+ *
+ * <p>重建排空期间（Issue #209）：{@link ReindexBarrier#isDraining()} 为真时返回
+ * {@link ConsumeStatus#SUSPEND} 挂起当前队列，不消费、不确认，让消息留在队列积压，
+ * 待重建切换成功后由 {@link PostIndexService#reindexAll()} 在重放暂存后恢复消费追平。
  */
 @Service
 public class PostCdcConsumeService {
@@ -38,13 +43,16 @@ public class PostCdcConsumeService {
 
     private final PostCdcHandler handler;
     private final PostCdcFailureService failureService;
+    private final ReindexBarrier reindexBarrier;
     private final int maxReconsumeTimes;
 
     public PostCdcConsumeService(PostCdcHandler handler,
                                  PostCdcFailureService failureService,
+                                 ReindexBarrier reindexBarrier,
                                  @Value("${app.search.cdc.max-reconsume-times:3}") int maxReconsumeTimes) {
         this.handler = handler;
         this.failureService = failureService;
+        this.reindexBarrier = reindexBarrier;
         this.maxReconsumeTimes = maxReconsumeTimes;
     }
 
@@ -57,6 +65,11 @@ public class PostCdcConsumeService {
     public ConsumeStatus consume(FlatMessage message, int reconsumeTimes) {
         if (message == null) {
             return ConsumeStatus.SUCCESS;
+        }
+        // 重建排空期间：不消费、不确认，挂起队列等待重建完成（Issue #209 排空屏障）。
+        // 重建切换后由 reindexAll 重放暂存并恢复消费，积压消息随后追平。
+        if (reindexBarrier.isDraining()) {
+            return ConsumeStatus.SUSPEND;
         }
         try {
             handler.handle(message);
