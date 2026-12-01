@@ -1,5 +1,11 @@
 # 切片 #4：Sentinel 基础限流保护 API
 
+---
+
+这是项目的**第四个切片**，讲的是"怎么挡住恶意刷接口"。社区开放 API 意味着任何人都能狂点，如果没有任何限制，一个脚本就能把数据库打爆、把正常用户的请求堵死。这个切片引入的 **Sentinel（阿里巴巴开源的流量控制组件）**，解决的核心难题就是**限流**：给每个核心接口设一个"每秒最多放多少个请求"的阈值（**QPS**，每秒查询数），超过的请求直接返回 429（请求太多，请稍后再试），不让它们继续消耗后端资源。
+
+在项目演进里的位置：限流是基础设施层的第一道闸门，放在整个请求链路的最前面。它和上下游的关系是——被限流挡下的请求根本不会走到后面的鉴权和 CSRF 校验，省下了最宝贵的计算资源；而切片 #1 的 SaToken 鉴权、#3 的 Caffeine 缓存都是它"保护"的对象。它属于"治理与加固"类的基础能力，和后面的分布式锁、监控等一起，让项目从"能跑"走向"抗造"。
+
 ## 1. 架构迁移全景
 
 ### 迁移前
@@ -50,7 +56,7 @@ try {
 ### 难点 2：自定义 Interceptor vs 官方适配器
 
 Sentinel 提供 `sentinel-spring-webmvc-v6x-adapter`，但：
-1. Spring Boot 4.x 基于 Jakarta EE，适配器可能还在 javax 时代
+1. Spring Boot 4.x 基于 **Jakarta EE**（一套新的 Java 企业标准，包名从 `javax.*` 改成了 `jakarta.*`），适配器可能还在 javax 时代
 2. 自定义 Interceptor 只有 50 行，路径映射逻辑完全可控
 3. 学习项目追求理解原理，不是搬依赖
 
@@ -59,7 +65,7 @@ Sentinel 提供 `sentinel-spring-webmvc-v6x-adapter`，但：
 当 `app.sentinel.enabled=false` 时，`SentinelConfig` 不加载，`SentinelRateLimitInterceptor` Bean 不存在。
 如果 `SaTokenConfigure` 直接构造器注入，Spring 会报 `NoSuchBeanDefinitionException`。
 
-用 `ObjectProvider<T>` + `getIfAvailable()` 实现优雅降级：
+用 `ObjectProvider<T>`（Spring 提供的"按需取 Bean"工具，Bean 不存在时返回 null 而不是报错）+ `getIfAvailable()` 实现优雅降级：
 
 ```java
 public SaTokenConfigure(..., ObjectProvider<SentinelRateLimitInterceptor> interceptor) {
@@ -91,10 +97,10 @@ if (rateLimitInterceptor != null) {
 
 ### Sentinel 滑动窗口算法
 
-Sentinel 使用滑动窗口（而非固定窗口）统计 QPS：
-- 将 1 秒分成多个小窗口（默认 500ms × 2）
+Sentinel 使用**滑动窗口**（而非固定窗口）统计 QPS：
+- 把 1 秒切成多个小窗口（默认 500ms × 2）
 - 每秒向前滑动，淘汰最老的窗口
-- 避免了固定窗口在边界时刻的流量突增问题
+- 避免了**固定窗口**在边界时刻的流量突增问题（比如正好卡在 0.99 秒和 1.01 秒各来一波，固定窗口会当成两波独立的额度放行）
 
 ```
 固定窗口：     |----1秒----|----1秒----|
@@ -118,8 +124,8 @@ order  1: CSRF 防护（双重提交 Cookie）
 
 **Q: Sentinel 和 Guava RateLimiter 有什么区别？**
 
-A: Guava RateLimiter 是单机限流，基于令牌桶算法，只能保护单个 JVM 内的资源。
-Sentinel 除了单机限流，还支持集群限流、熔断降级、系统保护等，功能更全面。
+A: **Guava RateLimiter** 是单机限流，基于**令牌桶算法**（按固定速率往桶里放"令牌"，请求来了取一个，没有就拒），只能保护单个 JVM 内的资源。
+Sentinel 除了单机限流，还支持**集群限流**（多实例共享额度）、**熔断降级**（下游挂了就快速失败，不拖死自己）、系统保护等，功能更全面。
 当前项目用 Sentinel-core（纯 Java SDK），和 Guava RateLimiter 的定位类似。
 
 **Q: 为什么用自定义 Interceptor 而不是 Sentinel 官方适配器？**

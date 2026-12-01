@@ -1,5 +1,13 @@
 # 切片 #3：Caffeine 本地缓存加速热读路径
 
+> ADR：[0006-read-path-hardening](../adr/0006-read-path-hardening.md)
+
+---
+
+这是项目的**第三个切片**，讲的是"读路径怎么变快"。社区论坛最典型的特征是**读多写少**：一篇热门帖子，每天有几万人点开看，但内容一天可能才改一次。如果每次打开帖子详情都老老实实去查数据库，数据库的宝贵性能就被浪费在重复查询上了。这个切片引入的 **Caffeine（一个 Java 进程内的本地缓存库）**，就是解决这个难题：把高频重复读的数据先缓存在进程内存里，下次直接从内存拿，纳秒级返回，不用碰数据库。
+
+在项目演进里的位置：这是"读路径加固"大工程的第一块（对应 ADR 0006 的决策一）。它和上下游的关系是——只加速"帖子详情"和"用户资料"这两个最热的读方法，写操作（改帖、点赞、评论）负责主动把缓存清掉，保证读到的不是过期数据；后续切片 #13 会把这层本地缓存升级成"本地 + Redis"的两级缓存，并补上防击穿、防穿透等一整套缓存经典问题，本切片是这套体系的基础。
+
 ## 1. 架构迁移全景
 
 ### 迁移前
@@ -17,9 +25,11 @@ Controller → Service → Repository → MySQL
 Controller → Service → @Cacheable → [Caffeine 本地缓存]
                     ↓ (未命中时)
               Repository → MySQL
-              
+
 写操作 → @CacheEvict → 驱逐缓存 → 下次读穿透 DB 获取最新数据
 ```
+
+**@Cacheable / @CacheEvict** 是 Spring Cache 的两个注解：前者表示"调用这个方法前先查缓存，命中就直接返回"，后者表示"调用这个方法后把缓存清掉"，都是缓存读写套路的标准写法。
 
 ### 变更清单
 
@@ -85,8 +95,8 @@ spring.cache.type=none → Spring Boot 应创建 NoOpCacheManager
 
 ### 难点 3：Spring AOP 代理与 Bean 间调用
 
-`@Cacheable` 和 `@CacheEvict` 基于 Spring AOP 代理实现，**只在 Bean 间调用时生效**。
-同一个 Bean 内的方法调用（self-invocation）不走代理，缓存注解无效。
+`@Cacheable` 和 `@CacheEvict` 基于 **Spring AOP 代理**实现（代理就是给对象包一层"外壳"，在方法前后插入额外逻辑），**只在 Bean 间调用时生效**。
+同一个 Bean 内的方法调用（**self-invocation**，自己调自己）不走代理，缓存注解无效。
 
 本切片中所有缓存注解都跨 Bean 调用（PostPublishingService → CommunityPostService），所以没有问题。
 
@@ -124,9 +134,9 @@ spring.cache.type=none → Spring Boot 应创建 NoOpCacheManager
 
 ### W-TinyLFU 淘汰算法
 
-Caffeine 使用 W-TinyLFU（Window Tiny Least Frequently Used），结合了 LRU 和 LFU 的优点：
-- **Window Cache（1%）**：新进入的元素先进入 LRU 窗口，防止一次性突发流量淘汰热数据
-- **Main Cache（99%）**：窗口淘汰的元素与 Main Cache 中最不常用的元素比较频率，频率高的留下
+缓存容量有限，装不下就得分出哪些该留、哪些该扔，这个"淘汰"策略决定命中率。Caffeine 使用 **W-TinyLFU（Window Tiny 最少频率使用）**，结合了 LRU 和 LFU 的优点：
+- **Window Cache（1%）**：新进入的元素先进入 **LRU（最近最少使用）** 窗口，防止一次性突发流量把真正的热数据挤掉
+- **Main Cache（99%）**：窗口淘汰的元素与 Main Cache 中最不常用的元素比较**频率**，频率高的留下
 
 对比：
 | 算法 | 优点 | 缺点 |
@@ -140,7 +150,7 @@ Caffeine 使用 W-TinyLFU（Window Tiny Least Frequently Used），结合了 LRU
 ```
 beforeInvocation=false（默认）：
   方法开始 → 执行方法体 → 方法返回 → 驱逐缓存
-  
+
 beforeInvocation=true：
   驱逐缓存 → 方法开始 → 执行方法体 → 方法返回
 ```
@@ -149,7 +159,7 @@ beforeInvocation=true：
 
 **Q: Caffeine 和 Redis 缓存有什么区别？什么时候用哪个？**
 
-A: Caffeine 是 JVM 本地缓存，延迟纳秒级，但不支持多节点共享。Redis 是分布式缓存，延迟毫秒级，支持多节点共享。
+A: **Caffeine 是 JVM 本地缓存**（数据存在应用进程内存里，不经过网络），延迟纳秒级，但不支持多节点共享。**Redis 是分布式缓存**（多实例共享），延迟毫秒级，支持多节点共享。
 一般用 Caffeine 做 L1（一级缓存），Redis 做 L2（二级缓存），形成多级缓存。
 当前项目是单体部署，Caffeine 足够。未来拆微服务后再引入 Redis 做 L2。
 
