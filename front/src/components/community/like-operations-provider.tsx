@@ -18,7 +18,10 @@ export function LikeOperationsProvider({ children, unknownRetentionMs = DEFAULT_
   const userId = user?.id;
   useEffect(() => {
     if (!userId) return;
-    const storage = { getItem: (key: string) => window.localStorage.getItem(key), setItem: (key: string, value: string) => window.localStorage.setItem(key, value) };
+    const storage = {
+      getItem: (key: string) => window.localStorage.getItem(key),
+      setItem: (key: string, value: string) => window.localStorage.setItem(key, value),
+    };
     const like = new InteractionCoordinator(
       client,
       "like",

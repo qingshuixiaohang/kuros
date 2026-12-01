@@ -156,10 +156,12 @@ describe("ticket #215 旧操作清理新状态", () => {
     // 旧操作进入 UNKNOWN（预算耗尽、冻结）
     beginInteraction(client, "like", "u", "p", BASE, "op-old");
     // 手动推进到 unknown 态
-    client.setQueryData<InteractionOperation>(
-      interactionKey("like", "u", "p"),
-      { operationId: "op-old", status: "unknown", value: { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 }, previous: BASE },
-    );
+    client.setQueryData<InteractionOperation>(interactionKey("like", "u", "p"), {
+      operationId: "op-old",
+      status: "unknown",
+      value: { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 },
+      previous: BASE,
+    });
     // 新操作取代 UNKNOWN：新值、新 operationId、新 pending
     const newBase = { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 };
     expect(beginInteraction(client, "like", "u", "p", newBase, "op-new")).toBe(true);

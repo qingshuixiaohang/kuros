@@ -19,12 +19,10 @@ describe("favorite operation confirmation", () => {
     const client = new QueryClient();
     const api: Transport = {
       submit: vi.fn().mockResolvedValue(undefined),
-      query: vi
-        .fn()
-        .mockResolvedValue({
-          status: "APPLIED",
-          state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 },
-        }),
+      query: vi.fn().mockResolvedValue({
+        status: "APPLIED",
+        state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 },
+      }),
     };
     const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
     const applied = { liked: false, favorited: true, likeCount: 5, favoriteCount: 7 };
@@ -78,12 +76,10 @@ describe("like and favorite record isolation", () => {
     const client = new QueryClient();
     const api: Transport = {
       submit: vi.fn().mockResolvedValue(undefined),
-      query: vi
-        .fn()
-        .mockResolvedValue({
-          status: "APPLIED",
-          state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 9 },
-        }),
+      query: vi.fn().mockResolvedValue({
+        status: "APPLIED",
+        state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 9 },
+      }),
     };
     const favoriteCoordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
     favoriteCoordinator.start("p", BASE, "fav-op");
@@ -153,7 +149,12 @@ describe("favorite rejection path", () => {
       "favorite",
       "a",
       api,
-      { getItem: () => null, setItem: () => { throw new Error("quota"); } },
+      {
+        getItem: () => null,
+        setItem: () => {
+          throw new Error("quota");
+        },
+      },
       [],
     );
     expect(coordinator.start("p", BASE, "op")).toBe(false);
@@ -251,7 +252,14 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     const status = (client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status;
     expect(status).toBe("unknown");
     // 冻结：临时覆盖保留用户点击的值
-    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "unknown" });
+    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({
+      liked: true,
+      favorited: false,
+      likeCount: 6,
+      favoriteCount: 0,
+      pending: true,
+      status: "unknown",
+    });
     // 预算耗尽后不再发起确认请求
     const queryCalls = api.query.mock.calls.length;
     coordinator.resume();
@@ -308,7 +316,11 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     // 用户刷新触发基础查询，服务端值与临时覆盖一致
     const serverValue: InteractionValue = { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 };
     client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
-    await client.getQueryCache().notify({ type: "updated", query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!, action: { type: "success", data: serverValue } as never });
+    await client.getQueryCache().notify({
+      type: "updated",
+      query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!,
+      action: { type: "success", data: serverValue } as never,
+    });
     expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
     expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false, status: "settled" });
   });
@@ -323,7 +335,11 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     // 服务端权威值与本地乐观值不一致：以服务端为准清理
     const serverValue: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
     client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
-    await client.getQueryCache().notify({ type: "updated", query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!, action: { type: "success", data: serverValue } as never });
+    await client.getQueryCache().notify({
+      type: "updated",
+      query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!,
+      action: { type: "success", data: serverValue } as never,
+    });
     expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
     expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual(serverValue);
   });

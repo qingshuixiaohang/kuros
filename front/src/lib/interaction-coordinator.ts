@@ -56,18 +56,18 @@ function countOf(kind: InteractionKind, value: InteractionValue): number {
 
 /** 校验 APPLIED 返回的 state 对应本 kind 的目标态与计数为合法数值。 */
 function validApplied(kind: InteractionKind, state: InteractionValue): boolean {
-  return (kind === "like" ? typeof state.liked === "boolean" : typeof state.favorited === "boolean") &&
+  return (
+    (kind === "like" ? typeof state.liked === "boolean" : typeof state.favorited === "boolean") &&
     Number.isSafeInteger(countOf(kind, state)) &&
-    countOf(kind, state) >= 0;
+    countOf(kind, state) >= 0
+  );
 }
 
 /** 基础缓存中的服务端值是否含本 kind 的合法目标态与计数。 */
 function validBaseValue(kind: InteractionKind, value: unknown): value is InteractionValue {
   if (!value || typeof value !== "object") return false;
   const v = value as InteractionValue;
-  return (kind === "like" ? typeof v.liked === "boolean" : typeof v.favorited === "boolean") &&
-    Number.isSafeInteger(countOf(kind, v)) &&
-    countOf(kind, v) >= 0;
+  return (kind === "like" ? typeof v.liked === "boolean" : typeof v.favorited === "boolean") && Number.isSafeInteger(countOf(kind, v)) && countOf(kind, v) >= 0;
 }
 
 export class InteractionCoordinator {
@@ -115,7 +115,10 @@ export class InteractionCoordinator {
           !item.operation ||
           typeof item.operation.operationId !== "string" ||
           typeof item.operation.status !== "string" ||
-          (item.operation.status !== "pending" && item.operation.status !== "confirmed" && item.operation.status !== "settled" && item.operation.status !== "unknown") ||
+          (item.operation.status !== "pending" &&
+            item.operation.status !== "confirmed" &&
+            item.operation.status !== "settled" &&
+            item.operation.status !== "unknown") ||
           typeof item.operation.value?.liked !== "boolean" ||
           typeof item.operation.value?.favorited !== "boolean" ||
           typeof item.operation.value?.likeCount !== "number" ||

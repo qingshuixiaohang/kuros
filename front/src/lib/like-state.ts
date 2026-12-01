@@ -1,5 +1,14 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { beginInteraction, confirmInteraction, interactionKey, readInteraction, settleInteraction, type InteractionOperation, type InteractionStatus, type InteractionValue } from "./interaction-state";
+import {
+  beginInteraction,
+  confirmInteraction,
+  interactionKey,
+  readInteraction,
+  settleInteraction,
+  type InteractionOperation,
+  type InteractionStatus,
+  type InteractionValue,
+} from "./interaction-state";
 
 /**
  * 点赞状态机（工单 #212 抽象、#213 三态流转为门面）。
