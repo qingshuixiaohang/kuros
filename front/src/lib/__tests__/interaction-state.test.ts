@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { beginInteraction, calibrateInteraction, confirmInteraction, interactionBaseKey, interactionKey, markUnknownInteraction, readInteraction, settleInteraction } from "../interaction-state";
+import {
+  beginInteraction,
+  calibrateInteraction,
+  confirmInteraction,
+  interactionBaseKey,
+  interactionKey,
+  markUnknownInteraction,
+  readInteraction,
+  settleInteraction,
+} from "../interaction-state";
 import type { InteractionValue } from "../interaction-state";
 
 const LIKE_BASE: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
@@ -122,7 +131,14 @@ describe("shared interaction state", () => {
       const applied = { liked: true, favorited: false, likeCount: 7, favoriteCount: 0 };
       beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
       // pending：确认中，临时覆盖生效，pending=true
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "pending" });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({
+        liked: true,
+        favorited: false,
+        likeCount: 6,
+        favoriteCount: 0,
+        pending: true,
+        status: "pending",
+      });
       // confirmed：APPLIED 落库，临时覆盖仍保留防闪回，pending 仍为 true
       confirmInteraction(client, "like", "a", "p", "op", applied);
       expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ ...applied, pending: true, status: "confirmed" });
@@ -192,7 +208,14 @@ describe("shared interaction state", () => {
       settleInteraction(client, "like", "a", "p", "one", { liked: true, favorited: false, likeCount: 7, favoriteCount: 0 });
       expect(client.getQueryData(["post-interactions", "p", "a"])).toBeUndefined();
       // 新操作的覆盖仍在
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true, status: "pending" });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({
+        liked: false,
+        favorited: false,
+        likeCount: 5,
+        favoriteCount: 0,
+        pending: true,
+        status: "pending",
+      });
     });
 
     it("lets a new operation start after a settled operation (terminal)", () => {
@@ -211,7 +234,14 @@ describe("shared interaction state", () => {
       beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
       markUnknownInteraction(client, "like", "a", "p", "op", { unknownAt: 1000 });
       // UNKNOWN：临时覆盖冻结，仍暴露用户刚才点击的值，pending 仍为 true（确认中语义）
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "unknown" });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({
+        liked: true,
+        favorited: false,
+        likeCount: 6,
+        favoriteCount: 0,
+        pending: true,
+        status: "unknown",
+      });
       const saved = client.getQueryData<{ status: string; unknownAt?: number }>(interactionKey("like", "a", "p"));
       expect(saved?.status).toBe("unknown");
       expect(saved?.unknownAt).toBe(1000);
@@ -282,7 +312,14 @@ describe("shared interaction state", () => {
       // 旧 UNKNOWN 的校准被 operationId 守卫拒绝：不移除新操作的覆盖
       calibrateInteraction(client, "like", "a", "p", "one", LIKE_BASE);
       expect(client.getQueryData(interactionKey("like", "a", "p"))).not.toBeNull();
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true, status: "pending" });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({
+        liked: false,
+        favorited: false,
+        likeCount: 5,
+        favoriteCount: 0,
+        pending: true,
+        status: "pending",
+      });
     });
 
     it("forces a server-value cleanup on timeout without judging the operation failed", () => {

@@ -90,12 +90,17 @@ function PostCard({
   // API 列表带精确 likeCount/favoriteCount；演示/搜索快照只有展示缩写，按 k/w 解析回近似值。
   const fallbackLikeCount = guide.likeCount ?? parsePostCount(guide.likes);
   const fallbackFavoriteCount = guide.favoriteCount ?? 0;
-  const interaction = initialInteraction ? { postId: postId ?? "", likeCount: fallbackLikeCount, favoriteCount: fallbackFavoriteCount, ...initialInteraction } : null;
+  const interaction = initialInteraction
+    ? { postId: postId ?? "", likeCount: fallbackLikeCount, favoriteCount: fallbackFavoriteCount, ...initialInteraction }
+    : null;
   const interactionPending = Boolean(postId && !interaction && !interactionUnavailable);
   const interactionDisabled = interactionUnavailable || Boolean(postId && !interaction);
   const isBookmarked = interactionUnavailable ? false : interaction ? interaction.favorited : postId ? false : bookmarked.includes(guide.id);
   const like = useSharedLike(postId ?? "", { liked: interaction?.liked ?? false, likeCount: interaction?.likeCount ?? fallbackLikeCount });
-  const favorite = useFavoriteInteraction(postId ?? "", { favorited: interaction?.favorited ?? false, favoriteCount: interaction?.favoriteCount ?? fallbackFavoriteCount });
+  const favorite = useFavoriteInteraction(postId ?? "", {
+    favorited: interaction?.favorited ?? false,
+    favoriteCount: interaction?.favoriteCount ?? fallbackFavoriteCount,
+  });
   const menuWasOpen = useRef(false);
   useEffect(() => {
     if (menuWasOpen.current && !menuOpen) {

@@ -1,5 +1,13 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { beginInteraction, confirmInteraction, interactionKey, readInteraction, type InteractionOperation, type InteractionStatus, type InteractionValue } from "./interaction-state";
+import {
+  beginInteraction,
+  confirmInteraction,
+  interactionKey,
+  readInteraction,
+  type InteractionOperation,
+  type InteractionStatus,
+  type InteractionValue,
+} from "./interaction-state";
 
 /**
  * 收藏状态机（工单 #212：收藏接入操作编号确认，与点赞同构）。

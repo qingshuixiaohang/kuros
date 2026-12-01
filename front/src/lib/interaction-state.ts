@@ -54,12 +54,10 @@ export type InteractionOperation = {
   unknownAt?: number;
 };
 
-export const interactionKey = (kind: InteractionKind, userId: string, postId: string) =>
-  [`interaction-operation-${kind}`, userId, postId] as const;
+export const interactionKey = (kind: InteractionKind, userId: string, postId: string) => [`interaction-operation-${kind}`, userId, postId] as const;
 
 /** 基础缓存键：与 community-queries 的 post-interactions 查询一致，承载服务端权威值。 */
-export const interactionBaseKey = (userId: string, postId: string) =>
-  ["post-interactions", postId, userId] as const;
+export const interactionBaseKey = (userId: string, postId: string) => ["post-interactions", postId, userId] as const;
 
 /**
  * 计算某个 kind 翻转后的目标态：点赞翻转 liked 与 likeCount，收藏翻转
@@ -67,9 +65,19 @@ export const interactionBaseKey = (userId: string, postId: string) =>
  */
 function nextValue(kind: InteractionKind, current: InteractionValue): InteractionValue {
   if (kind === "like") {
-    return { liked: !current.liked, favorited: current.favorited, likeCount: Math.max(0, current.likeCount + (current.liked ? -1 : 1)), favoriteCount: current.favoriteCount };
+    return {
+      liked: !current.liked,
+      favorited: current.favorited,
+      likeCount: Math.max(0, current.likeCount + (current.liked ? -1 : 1)),
+      favoriteCount: current.favoriteCount,
+    };
   }
-  return { liked: current.liked, favorited: !current.favorited, likeCount: current.likeCount, favoriteCount: Math.max(0, current.favoriteCount + (current.favorited ? -1 : 1)) };
+  return {
+    liked: current.liked,
+    favorited: !current.favorited,
+    likeCount: current.likeCount,
+    favoriteCount: Math.max(0, current.favoriteCount + (current.favorited ? -1 : 1)),
+  };
 }
 
 /**
@@ -188,7 +196,14 @@ export function settleInteraction(client: QueryClient, kind: InteractionKind, us
  * 状态推进到 unknown 并记录进入时刻 unknownAt，协调器据此做有界保留计时。UNKNOWN
  * 不判操作失败、不提示用户，只是停止轮询的降级等待。
  */
-export function markUnknownInteraction(client: QueryClient, kind: InteractionKind, userId: string, postId: string, operationId: string, at: { unknownAt: number }) {
+export function markUnknownInteraction(
+  client: QueryClient,
+  kind: InteractionKind,
+  userId: string,
+  postId: string,
+  operationId: string,
+  at: { unknownAt: number },
+) {
   const key = interactionKey(kind, userId, postId);
   const operation = client.getQueryData<InteractionOperation | null>(key);
   if (!operation || operation.operationId !== operationId) return;
