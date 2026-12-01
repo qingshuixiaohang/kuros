@@ -56,6 +56,7 @@ export function toGuide(post: ApiPost): Guide {
     replies: post.commentCount,
     likes: formatPostCount(post.likeCount),
     likeCount: post.likeCount,
+    favoriteCount: post.favoriteCount,
     tags: post.tags,
     mediaUrls: post.media?.length
       ? post.media
@@ -92,6 +93,7 @@ export function searchItemToGuide(item: PostSearchItem): Guide {
     replies: item.commentCount,
     likes: formatPostCount(item.likeCount),
     likeCount: item.likeCount,
+    favoriteCount: item.favoriteCount,
     tags: item.tags,
     highlight: item.highlight,
   };

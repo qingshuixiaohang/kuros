@@ -1,58 +1,84 @@
-# 26. 三服务请求关联 ID
+# 26 · 三服务请求关联 ID：一次请求，三个服务，日志怎么串起来
 
-## 架构迁移全景
+> 对应 ADR：[0010-request-id-propagation.md](../adr/0010-request-id-propagation.md)；落地 PR：#144
 
-一次浏览器请求可能经过 Gateway、kuros-backend，再由 backend 同步调用 kuros-user。改动前三处日志没有共同键，排查只能按时间、路径和状态猜测是否属于同一请求。本切片增加单请求日志关联：Gateway 生成 UUID 格式的 `X-Request-Id`，业务服务在请求作用域写入 MDC，Feign 子调用继续传播同一个值。
+## 一、这个模块在项目里解决什么
 
-该值只是日志关联 ID，不是 W3C trace、span 或采样系统。不同服务各自拥有过滤器和配置，没有新增跨服务 common 模块。
+Kuros 拆成了两个后端服务，请求进来要过 Gateway（网关，所有请求的统一正门）：一个浏览器请求，先到 Gateway，再被路由到 kuros-backend（内容域，管帖子、评论、互动这些），backend 在处理过程中还可能用 OpenFeign（服务间调用工具）去同步问 kuros-user（用户域，管人、昵称、资料）要作者资料。
 
-## 关键难点解析
+也就是说，**一次请求会跨越三个服务**。出问题要排查时，得翻 Gateway、backend、user 三个服务的日志。但改动之前，三处日志里没有一个共同的键，你只能靠时间戳、路径、状态码去猜：这几条日志到底是不是同一个请求？猜错了方向，排查就白费。
 
-- **不可信任客户端输入**：Gateway 始终覆盖入站 `X-Request-Id`。否则调用方可以复用固定值污染关联，或注入换行等内容影响日志。
-- **直连也必须可用**：backend/user 在 header 缺失或非法时生成新 UUID，并把实际值回显到响应。
-- **MDC 生命周期必须闭合**：过滤器在请求进入时写入，在 `finally` 中恢复此前值。异常路径也必须清理，否则线程复用会把旧 ID 带到下一请求。
-- **传播发生在调用线程**：Feign 拦截器读取当前 MDC；没有 HTTP 上下文时不写空 header。空值 header 会制造“已传播”的假象。
-- **日志只能记录安全字段**：Gateway 完成日志只保留 requestId、method、path、status。query、Cookie 和原始客户端 header 不进入日志。
+本切片解决的就是这件事：给一次请求配一个全链路唯一的**关联 ID**，三个服务的日志都用它串起来。拿到响应里回显的这个 ID，就能在三个服务的日志里把这次请求的完整轨迹查出来。
 
-## 简历 STAR 写法
+需要先说清楚它的边界：这个 ID **只是日志关联 ID**，不是 W3C 的分布式追踪（trace）、span 树，也不是采样系统。项目里 Actuator/Prometheus 指标继续负责「聚合看趋势」，本切片只管「单次请求定位」。三个服务各自定义自己的过滤器和配置，没有新增跨服务的 common 模块——这符合 ADR-0003 定下的服务边界。
 
-- **S**：三个服务串联处理一个请求，故障排查缺少稳定的跨服务关联键；外部输入又不能直接信任。
-- **T**：在不引入完整 tracing 基础设施的前提下，为同步 HTTP 请求和 Feign 子调用建立可检索、无日志注入风险的关联链路。
-- **A**：Gateway 生成并覆盖 UUID；backend/user 校验或重建 ID 并绑定 MDC；Feign 从 MDC 读取并传播；测试覆盖伪造值、非法值、异常清理、真实 HTTP 桩和安全日志字段。
-- **R**：PR #144 的建设性 CI 全绿；Backend 196 条测试、Gateway 11 条、User 46 条、Frontend 39 条及 Compose 全栈验证通过。
+## 二、关键难点解析
 
-## 原理详解
+**1. 客户端传进来的 ID 不可信，入口必须覆盖。**
+
+请求是外部来的，客户端有可能在 header 里塞一个 `X-Request-Id`。如果不加甄别就沿用，调用方可以复用一个固定的 ID 来污染关联（让很多请求看起来都像同一个），或者注入换行等字符来影响日志。所以 Gateway **始终覆盖**入站的 `X-Request-Id`：不管客户端传了什么，一律换成自己新生成的 UUID（一种标准格式的唯一编号）。宁可不信客户端，也不能让外部输入左右关联的准确性。
+
+**2. 服务被直连也必须能用。**
+
+Gateway 是正门，但不是所有请求都一定过网关——服务可能被直接访问，也可能被别的调用方调用。所以 backend 和 user 收到请求时，如果 header 缺失或格式非法，要自己生成一个新的 UUID，并把实际用到的值**回显到响应头**里，方便调用方拿到。入口层（Gateway）的保证，不能替代服务自身边界的校验。
+
+**3. MDC 的生命周期必须闭合，异常路径也要清理。**
+
+MDC（日志框架给当前处理线程保存附加字段的位置，可以理解成「跟这个线程绑定的临时便签本」，日志格式用 `requestId:%X{requestId}` 就能把便签本上的值打出来）。过滤器在请求进入时把 ID 写进 MDC，处理完要把之前的值**恢复**，放在 `finally` 块里做。为什么非要 `finally`？因为 Web 线程会被**复用**——一个线程处理完请求不会消失，接着去处理下一个请求。如果异常路径没清理，旧 ID 就会跟着线程带到下一个请求，日志串台。
+
+**4. 传播发生在调用线程，没有上下文就别写空 header。**
+
+backend 用 Feign 去调 user 时，由 Feign 的拦截器从当前线程的 MDC 里读出这个 ID，加到下游请求的 header 里。注意传播发生在**调用线程**上。如果没有 HTTP 请求上下文（比如不是从 HTTP 请求同步触发的后台任务），就**不写空 header**——空值 header 会制造「已经传播了」的假象，反而误导排查。
+
+**5. 日志只记安全字段。**
+
+Gateway 的「请求完成日志」只保留 requestId、method（方法）、path（路径）、status（状态码）。query（查询串）、Cookie、原始客户端 header 都不进日志，避免把敏感信息或可注入内容写进日志。
+
+## 三、简历 STAR 写法
+
+- **S（场景）**：一次请求跨越 Gateway、kuros-backend、kuros-user 三个服务，三处日志没有共同键，排查只能靠时间、路径和状态码猜是否同一次请求；而客户端传来的 ID 又不能直接信任。
+- **T（任务）**：在不引入完整 tracing 基础设施的前提下，为同步 HTTP 请求和 Feign 子调用建立一条可检索、无日志注入风险的关联链路。
+- **A（动作）**：Gateway 生成 UUID 并覆盖客户端传入值；backend/user 校验或重建 ID 并绑定 MDC、在 `finally` 清理；Feign 拦截器从 MDC 读取并向下游传播，无上下文不发空 header；日志只记安全字段；用伪造值、非法值、异常清理、真实 HTTP 桩和安全日志字段等测试覆盖。
+- **R（结果）**：PR #144 建设性 CI 全绿；Backend 196 条、Gateway 11 条、User 46 条、Frontend 39 条测试及 Compose 全栈验证全部通过。
+
+## 四、原理详解
+
+一次请求的完整流转，以及 ID 在每个环节怎么处理：
 
 ```text
 client
-  -> Gateway: generate UUID, overwrite input, echo header
-       -> backend: validate/regenerate, MDC scope, echo header
-            -> Feign interceptor: read MDC, add X-Request-Id
-                 -> user: validate/regenerate, MDC scope, echo header
+  -> Gateway: 生成 UUID，覆盖客户端传入值，回显 header
+       -> backend: 校验/重建 ID，绑定 MDC 作用域，回显 header
+            -> Feign 拦截器: 从 MDC 读值，加 X-Request-Id
+                 -> user: 校验/重建 ID，绑定 MDC 作用域，回显 header
 ```
 
-日志框架通过 `requestId:%X{requestId}` 读取当前线程 MDC。Gateway 是响应式网关，不在 Reactor 全局上下文中传播 MDC，而是在完成日志中显式携带过滤器中生成的局部值。
+几个要点：
 
-## 面试八股文整理
+- **日志框架**通过 `requestId:%X{requestId}` 读取当前线程 MDC。ID 绑在线程上，哪个线程打日志，哪个线程的 MDC 里就带这个值。
+- **Gateway 是响应式网关**（基于 Reactor 的非阻塞模型），它**不会**在 Reactor 的全局上下文里自动传播 MDC。所以 Gateway 的做法是：在过滤器里生成一个局部值，在「完成日志」中**显式**把这个值带上，不依赖框架的上下文传播。
+- **三个服务各自实现**自己的 header 处理和过滤器，不新增跨服务 common 模块。三份逻辑不多，换来的是服务边界不被打破，也避免为了省几行代码引入跨服务构建耦合。
 
-1. **为什么不用 `traceparent`？** 这一批只需要同步请求日志关联，没有 span 树、采样和 exporter 需求。直接引入半套 tracing 会扩大依赖和排障面。
-2. **为什么 Gateway 不沿用客户端 ID？** 客户端值不可信，固定或伪造 ID 会削弱关联准确性，并带来日志注入风险。
-3. **为什么 backend/user 还要重新校验？** 服务可以被直接访问，也可能被其他调用方调用。入口层的保证不能替代服务自身边界校验。
-4. **为什么 MDC 放在 `finally` 清理？** Web 线程会被复用；异常离开路径如果没有清理，后续请求可能带上旧 ID。
-5. **为什么 Feign 只从 MDC 读？** 它复用 HTTP 请求内的同一关联值，不需要修改每个客户端方法，也不会把空上下文伪装成有效传播。
-6. **这和 Metrics 有什么区别？** Metrics 聚合趋势，日志关联 ID 定位单次请求。二者互补，本切片没有修改 Actuator/Prometheus 指标语义。
+## 五、面试八股文整理
 
-## 技术选型对比
+1. **为什么不用 `traceparent`（W3C 分布式追踪头）？** 这一批只需要同步请求的日志关联，没有 span 树、采样和 exporter（把数据导出到追踪后端）的需求。直接引入半套 tracing 会扩大依赖和排障面，得不偿失。
+2. **为什么 Gateway 不沿用客户端传的 ID？** 客户端值不可信。固定或伪造的 ID 会削弱关联准确性，还带来日志注入风险，所以一律覆盖。
+3. **为什么 backend/user 还要重新校验？** 服务可以被直连，也可能被其他调用方调用。入口层 Gateway 的保证，不能替代服务自身边界的校验——每个服务都要对自己的入口负责。
+4. **为什么 MDC 放在 `finally` 清理？** Web 线程会被复用。如果异常离开路径没清理，后续请求的日志可能带上旧 ID，串台。
+5. **为什么 Feign 只从 MDC 读？** 它复用当前 HTTP 请求里的那个关联值，不需要去改每个客户端方法，也不会把空上下文伪装成有效传播。
+6. **这和 Metrics 有什么区别？** Metrics（指标）是聚合看整体趋势，日志关联 ID 是定位单次请求。二者互补，本切片没有修改 Actuator/Prometheus 的指标语义。
+
+## 六、技术选型对比
 
 | 方案 | 优点 | 缺点 | 本项目结论 |
 |---|---|---|---|
 | 自定义 `X-Request-Id` | 依赖少、同步链路直观、测试成本低 | 没有 span/采样能力 | 采用 |
-| Micrometer Tracing + OTel | 标准和生态完整 | 依赖、上下文桥接和测试面显著扩大 | 本批不采用 |
-| 每个 Feign 方法手写 header 参数 | 显式 | 重复、易漏、业务接口被观测需求污染 | 采用统一拦截器替代 |
+| Micrometer Tracing + OpenTelemetry | 标准和生态完整 | 依赖、上下文桥接和测试面显著扩大 | 本批不采用 |
+| 每个 Feign 方法手写 header 参数 | 显式 | 重复、易漏、业务接口被观测需求污染 | 用统一拦截器替代 |
 | 新增 common 模块共享过滤器 | 单份源码 | 破坏当前服务边界，三行逻辑换来跨服务构建耦合 | 各自实现并纳入兼容性测试 |
 
-## 面试叙事模板
+## 七、面试叙事模板
 
-**30 秒版**：社区请求经过 Gateway 后还会跨 backend 和 user 服务，我在入口生成并覆盖请求 ID，两个业务服务把它绑定到 MDC，Feign 再向用户服务传播。这样日志能用同一个 ID 串起来，同时不信任客户端输入，也不把空上下文写成有效 header。
+**30 秒版**：社区请求经过 Gateway 后还会跨 backend 和 user 两个服务，我在入口生成并覆盖一个请求 ID，两个业务服务把它绑定到 MDC，Feign 再向用户服务传播。这样日志能用同一个 ID 串起来，同时不信任客户端输入，也不把空上下文写成有效 header。
 
-**2 分钟版**：我先确认这条链路只包含同步 HTTP 和 Feign，因此没有直接上 OTel，而是做了一个最小可验证的关联 ID。Gateway 生成 UUID 并覆盖伪造输入；直连业务服务会校验 UUID，非法值重新生成；过滤器在请求结束后恢复 MDC，异常路径也在 `finally` 清理。backend 到 user 的 Feign 拦截器从 MDC 读取值，没有上下文不发送空 header。最后用 Gateway 集成、Servlet filter、Feign HTTP 桩和日志字段测试覆盖。全量 CI 中 Backend 196 条、Gateway 11 条、User 46 条测试通过，Compose 全栈也继续通过。
+**2 分钟版**：我先确认这条链路只包含同步 HTTP 和 Feign 调用，所以没有直接上 OpenTelemetry，而是做了一个最小、可验证的关联 ID。Gateway 生成 UUID 并覆盖客户端伪造的输入；直连业务服务会校验 UUID，非法或缺失就重新生成，并把实际值回显到响应。过滤器在请求处理期间把 ID 写进 MDC，结束时在 `finally` 里恢复，异常路径也清理，避免线程复用把旧 ID 带到下一个请求。backend 到 user 的 Feign 拦截器从 MDC 读取值，没有 HTTP 上下文就不发送空 header，防止制造「已传播」的假象。日志只记 requestId、method、path、status，不碰 query 和原始 header。最后用 Gateway 集成、Servlet filter、Feign HTTP 桩和日志字段测试覆盖。全量 CI 中 Backend 196 条、Gateway 11 条、User 46 条测试通过，Compose 全栈也继续通过。

@@ -6,6 +6,10 @@
 
 ---
 
+这是整个项目的**第一个切片**，也是后面一切的地基。Kuros 是一个鸣潮攻略与内容社区，用户要发帖、评论、点赞，第一步就得先知道"你是谁、你能不能干这个"——这就是认证（确认你登录了）和鉴权（确认你有权做这个操作）。在往微服务演进之前，项目先把这个地基打好：把原来"会话存数据库、权限写死在代码里"的笨办法，换成 **SaToken（管登录令牌的框架）+ Redis（内存数据库，存会话和权限）+ RBAC（用四张表管理权限的模型）** 这套组合。
+
+这套方案在项目演进里的位置很关键：它解决了单机时代的三个老毛病——每次登录要查两次数据库、多开几台实例后会话不共享、验证码重启就丢。更重要的是，它给后面的微服务拆分铺了路——以后内容域服务想确认一个用户的身份，只要去共享的 Redis 里查同一个会话就行，不用再依赖数据库里的旧会话表。下面用大白话把这次重构讲清楚。
+
 ## 一、架构迁移全景
 
 ### 重构前（旧架构）
@@ -55,8 +59,6 @@
 | 短信发送 | 同步 | 异步线程池 + SmsSender 策略接口 |
 | CSRF | Spring Security 内置 | 自实现拦截器（~50 行） |
 
----
-
 ## 二、关键难点解析
 
 ### 难点 1：事务边界问题（最关键的坑）
@@ -79,11 +81,11 @@ TransactionSynchronizationManager.registerSynchronization(new TransactionSynchro
 
 **原理**：Spring 的 `TransactionSynchronization` 回调机制，`afterCommit()` 在 DB 事务成功提交后才执行，保证"DB 先落盘，Redis 再缓存"。
 
-**如果 afterCommit 失败怎么办？** Redis 写入异常不会导致 DB 回滚（事务已提交），但缓存未写入。下次该用户请求时，`StpInterfaceImpl` 发现 Redis 未命中 → 回源 DB 查询 → 补写 Redis。这就是 Cache-Aside 模式的自愈能力。
+**如果 afterCommit 失败怎么办？** Redis 写入异常不会导致 DB 回滚（事务已提交），但缓存未写入。下次该用户请求时，`StpInterfaceImpl` 发现 Redis 未命中 → 回源 DB 查询 → 补写 Redis。这就是 Cache-Aside 模式（读时先查缓存、命中就返回、没命中查库再回写缓存）的自愈能力。
 
 ### 难点 2：CSRF 拦截器顺序
 
-**问题**：CSRF 拦截器与鉴权拦截器的执行顺序决定了 API 的 HTTP 状态码语义。
+**问题**：CSRF（跨站请求伪造，简单说就是有人冒充你的浏览器偷偷发请求）拦截器与鉴权拦截器的执行顺序，决定了 API 返回什么 HTTP 状态码，这个语义不能乱。
 
 | 顺序 | 游客 POST 结果 | 是否正确 |
 |---|---|---|
@@ -106,7 +108,7 @@ SaRouter.match(SaHttpMethod.GET).match("/api/v1/posts/**").stop();
 
 ### 难点 4：RBAC 查询的 JPQL 陷阱
 
-**问题**：JPQL 只能 JOIN 已映射为 JPA 实体的类，不能 JOIN 原生表名。
+**问题**：JPQL（Java 持久化查询语言，就是面向 JPA 实体写的查询语句）只能 JOIN 已映射为 JPA 实体的类，不能 JOIN 原生表名。
 
 ```java
 // 错误：JPQL 不能 join 原生表名
@@ -122,15 +124,13 @@ SaRouter.match(SaHttpMethod.GET).match("/api/v1/posts/**").stop();
 
 ### 难点 5：前端零改动的 Cookie 兼容
 
-SaToken 配置精确对齐旧版 Cookie 属性：
+SaToken 配置精确对齐旧版 Cookie 属性，让前端一行代码都不用改：
 ```properties
 sa-token.token-name=KUROS_SESSION      # Cookie 名不变
 sa-token.is-read-cookie=true            # 从 Cookie 读 Token
 sa-token.cookie-httponly=true           # XSS 防护
 sa-token.cookie-same-site=Lax           # CSRF 防护
 ```
-
----
 
 ## 三、简历 STAR 写法
 
@@ -153,8 +153,6 @@ sa-token.cookie-same-site=Lax           # CSRF 防护
 ### 精简版（简历一行）
 
 > 针对单机 Session 每次认证查 2 次 DB、无法水平扩展的问题，引入 SaToken + Redis 实现分布式会话；设计 RBAC 权限模型（四表 + Redis 权限缓存），登录事务边界通过 `afterCommit()` 保证缓存一致性；完全替代 Spring Security，认证性能从 2 次 DB 降为 1 次 Redis O(1) 查询。
-
----
 
 ## 四、原理详解
 
@@ -203,9 +201,11 @@ StpUtil.login(userId)
    → 不同 → 403
 ```
 
-**为什么能防 CSRF？** 攻击者的恶意网站可以自动带上 Cookie（浏览器行为），但无法读取 Cookie 的值放到 Header 中（同源策略限制）。
+**为什么能防 CSRF？** 攻击者的恶意网站可以自动带上 Cookie（浏览器行为），但无法读取 Cookie 的值放到 Header 中（浏览器同源策略的限制）。
 
 ### 4.4 RBAC 权限模型
+
+**RBAC（基于角色的访问控制）** 的思路是：不直接给用户分配权限，而是先给用户挂角色，再给角色配权限。用户 ←M:N→ 角色 ←M:N→ 权限，中间两张关联表：
 
 ```
 用户 ←M:N→ 角色 ←M:N→ 权限
@@ -233,17 +233,15 @@ verify(phone, code):
   2. 比对 → 成功则 DEL sms:code:{phone}（一次性使用，防重放）
 ```
 
----
-
 ## 五、面试八股文整理
 
 ### Q1：为什么用 SaToken 不用 Spring Security？
 
-> Spring Security 的过滤器链模型过于重量级，对于"Cookie + Token"的简单认证场景学习成本和调试成本都很高。SaToken 以拦截器方式接入，API 简洁（`StpUtil.login()` / `StpUtil.checkLogin()`），且原生支持 Redis 存储，更适合微服务架构下的轻量级鉴权。
+> Spring Security 的过滤器链模型过于重量级，对于"Cookie + Token"的简单认证场景，学习成本和调试成本都很高。SaToken 以拦截器方式接入，API 简洁（`StpUtil.login()` / `StpUtil.checkLogin()`），且原生支持 Redis 存储，更适合微服务架构下的轻量级鉴权。
 
 ### Q2：为什么不用 JWT？
 
-> JWT 无状态 Token 的致命缺陷是**无法主动失效**——一旦签发，在过期前始终有效。如果需要"踢人下线"、"实时撤销权限"、"修改密码后所有会话失效"等功能，JWT 需要额外引入黑名单机制（本质上又回到了 Redis 存储）。SaToken + Redis 天然支持：`StpUtil.kickout(userId)` 一行代码踢下线。
+> **JWT（JSON Web Token，一种自包含的无状态令牌）** 的致命缺陷是**无法主动失效**——一旦签发，在过期前始终有效。如果需要"踢人下线"、"实时撤销权限"、"修改密码后所有会话失效"等功能，JWT 需要额外引入黑名单机制（本质上又回到了 Redis 存储）。SaToken + Redis 天然支持：`StpUtil.kickout(userId)` 一行代码踢下线。
 
 ### Q3：Redis 和 DB 的数据一致性怎么保证？
 
@@ -251,7 +249,7 @@ verify(phone, code):
 
 ### Q4：验证码为什么存 Redis 而不是数据库？
 
-> 1. **TTL 自动过期**：Redis 的 key 过期机制天然适合验证码，不需要定时任务清理
+> 1. **TTL（过期时间）自动过期**：Redis 的 key 过期机制天然适合验证码，不需要定时任务清理
 > 2. **性能**：Redis 是内存操作，比 MySQL 快 10-100 倍
 > 3. **分布式**：多实例共享同一个 Redis，实例 A 发的验证码在实例 B 上也能验证
 
@@ -261,7 +259,7 @@ verify(phone, code):
 
 ### Q6：RBAC 权限缓存在 Redis 里用什么数据结构？为什么？
 
-> 用 **Redis Set**（`SADD` / `SMEMBERS`）。原因：权限列表是无序、去重的字符串集合——正好是 Set 的语义；`SMEMBERS` 一次返回全部元素；未来判断"用户是否有某权限"可用 `SISMEMBER` O(1) 判断。
+> 用 **Redis Set（集合）**（`SADD` / `SMEMBERS`）。原因：权限列表是无序、去重的字符串集合——正好是 Set 的语义；`SMEMBERS` 一次返回全部元素；未来判断"用户是否有某权限"可用 `SISMEMBER` O(1) 判断。
 
 ### Q7：`afterCommit()` 如果执行失败怎么办？
 
@@ -270,8 +268,6 @@ verify(phone, code):
 ### Q8：为什么 users.role 冗余字段要保留？
 
 > 保持现有 API 响应格式不变（`AuthUserResponse` 返回 role 字段），前端零改动。RBAC 表是权威来源，`users.role` 是快捷查询字段，登录时从 RBAC 表同步。
-
----
 
 ## 六、技术选型对比
 
@@ -304,8 +300,6 @@ verify(phone, code):
 | 细粒度 | 粗（只有 USER/ADMIN） | 细（post:create, report:handle 等） |
 | 面试价值 | 低 | 高（可聊表设计、缓存策略） |
 | 扩展性 | 加新角色要改代码 | 加角色只 INSERT 一行 |
-
----
 
 ## 七、面试叙事模板
 

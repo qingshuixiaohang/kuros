@@ -20,8 +20,8 @@ import { CommunityPageFrame } from "@/components/community/community-pages";
 import { CommunityImageCarousel } from "@/components/community/community-carousel";
 import { CommunityFollowButton } from "@/components/community/community-follow-button";
 import { CommunityAvatar } from "@/components/community/community-avatar";
-import { useCommentsQuery, useCreateCommentMutation, useDeleteCommentMutation, useFavoriteMutation, usePostInteractionsQuery } from "@/lib/community-queries";
-import { useSharedLike } from "@/components/community/like-operations-provider";
+import { useCommentsQuery, useCreateCommentMutation, useDeleteCommentMutation, usePostInteractionsQuery } from "@/lib/community-queries";
+import { useFavoriteInteraction, useSharedLike } from "@/components/community/like-operations-provider";
 import { CommunityReportDialog } from "@/components/community/community-report-dialog";
 import { useCommunityDemo } from "@/components/community/community-interactions";
 import { ApiError, fetchPost, type ApiComment, type PostInteraction, type ReportTargetType } from "@/lib/api";
@@ -95,7 +95,6 @@ function scrollToElement(element: HTMLElement | null) {
 function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
   const { requestLogin, notify, user } = useCommunityDemo();
   const interactionsQuery = usePostInteractionsQuery(postId, user?.id);
-  const favoriteMutation = useFavoriteMutation(postId);
   const interactionUnavailable = interactionsQuery.isError;
   const interaction: PostInteraction = interactionsQuery.data ?? {
     postId,
@@ -105,20 +104,15 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
     favorited: false,
   };
   const like = useSharedLike(postId, interaction);
-  const display = { ...interaction, liked: like.liked, likeCount: like.likeCount };
-  const loading = favoriteMutation.isPending;
-  async function change(kind: "like" | "favorite") {
-    if (loading) return;
+  const favorite = useFavoriteInteraction(postId, { favorited: interaction.favorited, favoriteCount: interaction.favoriteCount });
+  const display = { ...interaction, liked: like.liked, likeCount: like.likeCount, favorited: favorite.favorited, favoriteCount: favorite.favoriteCount };
+  function changeLike() {
     try {
-      if (kind === "like") {
-        if (!user) {
-          notify("登录后请再次点赞");
-          return;
-        }
-        if (!like.start()) notify("点赞暂不可用，请稍后重试");
-      } else {
-        await favoriteMutation.mutateAsync(display.favorited ? "unfavorite" : "favorite");
+      if (!user) {
+        notify("登录后请再次点赞");
+        return;
       }
+      if (!like.start()) notify("点赞暂不可用，请稍后重试");
     } catch (error) {
       notify(error instanceof Error ? error.message : "操作失败，请稍后重试");
     }
@@ -132,7 +126,7 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
         <MessageCircle size={26} />
         <span>{guide.replies}</span>
       </button>
-      {interactionUnavailable && !like.pending ? (
+      {interactionUnavailable && !like.pending && !favorite.pending ? (
         <div className="post-reaction-error" role="status">
           <span>互动状态暂不可用，请重试。</span>
           <button className="secondary-button" onClick={() => interactionsQuery.refetch()} type="button">
@@ -143,11 +137,11 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
         <>
           <button
             className={display.liked ? "is-active" : ""}
-            disabled={loading || like.pending}
+            disabled={like.pending}
             type="button"
             onClick={() =>
               protect(() => {
-                void change("like");
+                changeLike();
               })
             }
             aria-label={display.liked ? "取消点赞" : "点赞"}
@@ -158,18 +152,15 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
           {like.pending && <span role="status">点赞待确认</span>}
           <button
             className={display.favorited ? "is-active is-bookmarked" : ""}
-            disabled={loading}
+            disabled={favorite.pending}
             type="button"
-            onClick={() =>
-              protect(() => {
-                void change("favorite");
-              })
-            }
+            onClick={() => favorite.start()}
             aria-label={display.favorited ? "取消收藏" : "收藏"}
           >
             <Bookmark fill={display.favorited ? "currentColor" : "none"} size={27} />
             <span>{display.favorited ? "已藏" : "收藏"}</span>
           </button>
+          {favorite.pending && <span role="status">收藏待确认</span>}
         </>
       )}
     </aside>

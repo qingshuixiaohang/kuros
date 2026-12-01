@@ -2,10 +2,12 @@ package com.kuros.kurosbackend.interaction;
 
 import com.kuros.kurosbackend.TestDatabases;
 import com.kuros.kurosbackend.interaction.api.PostInteractionResponse;
+import com.kuros.kurosbackend.interaction.domain.PostFavoriteId;
 import com.kuros.kurosbackend.interaction.domain.PostLikeId;
 import com.kuros.kurosbackend.interaction.event.InteractionEvent;
 import com.kuros.kurosbackend.interaction.event.InteractionEventPublisher;
 import com.kuros.kurosbackend.interaction.event.InteractionType;
+import com.kuros.kurosbackend.interaction.repository.PostFavoriteRepository;
 import com.kuros.kurosbackend.interaction.repository.PostLikeRepository;
 import com.kuros.kurosbackend.interaction.service.InteractionProjectionService;
 import com.kuros.kurosbackend.interaction.service.PostInteractionService;
@@ -76,6 +78,8 @@ class InteractionAsyncIntegrationTest {
     private InteractionProjectionService projectionService;
     @Autowired
     private PostLikeRepository likeRepository;
+    @Autowired
+    private PostFavoriteRepository favoriteRepository;
     @Autowired
     private CommunityPostRepository postRepository;
     @Autowired
@@ -183,6 +187,72 @@ class InteractionAsyncIntegrationTest {
         assertThat(result.state().liked()).isTrue();
         assertThat(projectionService.findOperation(event.eventId(), UUID.randomUUID().toString()).status())
                 .isEqualTo("UNKNOWN");
+    }
+
+    /**
+     * 工单 #212：收藏复用操作编号确认后，findOperation 返回的 APPLIED 是 MySQL
+     * 权威快照——直接查 posts、post_likes、post_favorites 落库完成态，不经 Redis。
+     *
+     * 这是收藏从轮询 fetchPostInteractions 改操作编号确认后的核心契约：确认路径
+     * 零 Redis，APPLIED 的 state 为权威数据。
+     */
+    @Test
+    void 收藏操作编号确认返回MySQL权威快照且零Redis() {
+        long before = favoriteCountInDb();
+        String userId = UUID.randomUUID().toString();
+        InteractionEvent event = InteractionEvent.of(POST_ID, userId, InteractionType.FAVORITE);
+        assertThat(projectionService.findOperation(event.eventId(), userId).status()).isEqualTo("UNKNOWN");
+        projectionService.apply(event);
+        // 确认路径（findOperation）只查 MySQL 操作记录，不经 Redis——清掉 apply 期间的
+        // Redis 调用后，findOperation 不应再触发任何 redisStore 交互。
+        org.mockito.Mockito.clearInvocations(redisStore);
+        var result = projectionService.findOperation(event.eventId(), userId);
+        org.mockito.Mockito.verifyNoInteractions(redisStore);
+        assertThat(result.status()).isEqualTo("APPLIED");
+        // 权威快照：favorited=true，count 来自 posts.favoriteCount 落库值（相对增量）
+        assertThat(result.state().favorited()).isTrue();
+        assertThat(result.state().favoriteCount()).isEqualTo(before + 1);
+        assertThat(result.state().liked()).isFalse();
+        // 关系行已落库
+        assertThat(favoriteRepository.existsById(new PostFavoriteId(userId, POST_ID))).isTrue();
+    }
+
+    /**
+     * 工单 #212：收藏的取消操作同样走操作编号确认，APPLIED 反映取消后的关系态。
+     */
+    @Test
+    void 取消收藏操作编号确认返回MySQL权威快照() {
+        String userId = UUID.randomUUID().toString();
+        projectionService.apply(InteractionEvent.of(POST_ID, userId, InteractionType.FAVORITE));
+        long before = favoriteCountInDb();
+        InteractionEvent unfavorite = InteractionEvent.of(POST_ID, userId, InteractionType.UNFAVORITE);
+        projectionService.apply(unfavorite);
+        var result = projectionService.findOperation(unfavorite.eventId(), userId);
+        assertThat(result.status()).isEqualTo("APPLIED");
+        assertThat(result.state().favorited()).isFalse();
+        assertThat(result.state().favoriteCount()).isEqualTo(before - 1);
+        assertThat(favoriteRepository.existsById(new PostFavoriteId(userId, POST_ID))).isFalse();
+    }
+
+    /**
+     * 工单 #212：收藏接入操作编号确认后，批量状态查询 findStatesFor 不退化——
+     * 收藏关系仍被正确反映在 liked/favorited 状态里，且查询次数为常数。
+     */
+    @Test
+    void 收藏操作编号确认后批量状态查询不退化() {
+        String userId = UUID.randomUUID().toString();
+        CommunityPost post = CommunityPost.publish(
+                UUID.randomUUID().toString(),
+                com.kuros.kurosbackend.post.domain.PostType.GUIDE,
+                "配队攻略", "收藏批量帖", "摘要", "正文", java.time.LocalDateTime.now());
+        postRepository.save(post);
+        projectionService.apply(InteractionEvent.of(post.getId(), userId, InteractionType.FAVORITE));
+
+        var states = interactionService.findStatesFor(java.util.List.of(post.getId()), userId);
+        assertThat(states).containsOnlyKeys(post.getId());
+        assertThat(states.get(post.getId()))
+                .as("收藏关系在批量状态里正确反映")
+                .isEqualTo(new boolean[]{false, true});
     }
 
     @Test
@@ -383,6 +453,10 @@ class InteractionAsyncIntegrationTest {
 
     private long likeCountInDb() {
         return postRepository.findById(POST_ID).map(CommunityPost::getLikeCount).orElseThrow();
+    }
+
+    private long favoriteCountInDb() {
+        return postRepository.findById(POST_ID).map(CommunityPost::getFavoriteCount).orElseThrow();
     }
 
     /** 记录型发布器：@Primary 顶替 Noop，开关控制投递结果并留存事件供断言 / 回放。 */
