@@ -117,3 +117,29 @@ export function useSharedFavorite(postId: string, fallback: FavoriteValue) {
     },
   };
 }
+
+/**
+ * 收藏接入的共享封装（工单 #214 审查：消除 Feed 与详情页的重复改写）。
+ *
+ * 把收藏交互的登录检查、提示文案与 disable 条件收敛到一处：两处组件复用，
+ * 不再各写一遍「登录后请再次收藏 / 收藏暂不可用，请稍后重试」与
+ * `disabled={favorite.pending}`。`start` 已封装乐观提交，组件只需绑定点击事件。
+ */
+export function useFavoriteInteraction(postId: string, fallback: FavoriteValue) {
+  const { user, requestLogin, notify } = useCommunityDemo();
+  const favorite = useSharedFavorite(postId, fallback);
+  function start() {
+    requestLogin(() => {
+      try {
+        if (!user) {
+          notify("登录后请再次收藏");
+          return;
+        }
+        if (!favorite.start()) notify("收藏暂不可用，请稍后重试");
+      } catch (error) {
+        notify(error instanceof Error ? error.message : "操作失败，请稍后重试");
+      }
+    });
+  }
+  return { ...favorite, start };
+}

@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { beginInteraction, confirmInteraction, interactionKey, readInteraction, settleInteraction, type InteractionOperation, type InteractionValue } from "./interaction-state";
+import { beginInteraction, confirmInteraction, interactionKey, readInteraction, settleInteraction, type InteractionOperation, type InteractionStatus, type InteractionValue } from "./interaction-state";
 
 /**
  * 点赞状态机（工单 #212 抽象、#213 三态流转为门面）。
@@ -28,9 +28,12 @@ export function beginLike(client: QueryClient, userId: string, postId: string, c
   return beginInteraction(client, "like", userId, postId, toFullLike(client, userId, postId, current), operationId);
 }
 
-export function readLike(client: QueryClient, userId: string, postId: string, fallback: LikeValue) {
-  const { liked, likeCount, pending } = readInteraction(client, "like", userId, postId, toFullLike(client, userId, postId, fallback));
-  return { liked, likeCount, pending };
+/** readLike 的返回形态：在两字段值上暴露 pending 与真实 status，供组件区分降级态。 */
+export type LikeRead = LikeValue & { pending: boolean; status: InteractionStatus };
+
+export function readLike(client: QueryClient, userId: string, postId: string, fallback: LikeValue): LikeRead {
+  const { liked, likeCount, pending, status } = readInteraction(client, "like", userId, postId, toFullLike(client, userId, postId, fallback));
+  return { liked, likeCount, pending, status };
 }
 
 export function confirmLike(client: QueryClient, userId: string, postId: string, operationId: string, value: LikeValue) {

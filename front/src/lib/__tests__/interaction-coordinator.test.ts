@@ -36,12 +36,13 @@ describe("favorite operation confirmation", () => {
       likeCount: 5,
       favoriteCount: 1,
       pending: true,
+      status: "pending",
     });
     await coordinator.wait("p");
     // 确认后用 APPLIED 权威数据（favoriteCount=7）直写基础缓存，临时覆盖移除
     expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toMatchObject(applied);
     // settled 后用户可见状态以基础缓存（APPLIED 权威值）为准，无待确认
-    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false });
+    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false, status: "settled" });
     expect(api.submit).toHaveBeenCalledWith("op", "p", true, expect.any(AbortSignal));
   });
 
@@ -95,6 +96,7 @@ describe("like and favorite record isolation", () => {
       likeCount: 5,
       favoriteCount: 0,
       pending: false,
+      status: "settled",
     });
   });
 
@@ -138,7 +140,7 @@ describe("favorite rejection path", () => {
     const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, [], onRejected);
     coordinator.start("p", BASE, "op");
     await coordinator.wait("p");
-    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false, status: "settled" });
     expect(api.query).not.toHaveBeenCalled();
     expect(onRejected).toHaveBeenCalledTimes(1);
   });
@@ -156,7 +158,7 @@ describe("favorite rejection path", () => {
     );
     expect(coordinator.start("p", BASE, "op")).toBe(false);
     expect(api.submit).not.toHaveBeenCalled();
-    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false, status: "settled" });
   });
 });
 
@@ -195,7 +197,7 @@ describe("APPLIED direct-write cleanup (ticket #213)", () => {
     await coordinator.wait("p");
     // settled 终态：临时覆盖移除，用户可见状态以基础缓存权威数据为准
     expect(client.getQueryData(["interaction-operation-favorite", "a", "p"])).toBeNull();
-    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false });
+    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false, status: "settled" });
   });
 
   it("does not trigger a refetch of post-interactions after confirmation", async () => {
@@ -249,7 +251,7 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     const status = (client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status;
     expect(status).toBe("unknown");
     // 冻结：临时覆盖保留用户点击的值
-    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true });
+    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "unknown" });
     // 预算耗尽后不再发起确认请求
     const queryCalls = api.query.mock.calls.length;
     coordinator.resume();
@@ -272,7 +274,26 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
     expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual(serverValue);
-    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false });
+    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false, status: "settled" });
+    expect(onRejected).not.toHaveBeenCalled();
+  });
+
+  it("timeout cleanup with no base cache removes the overlay without writing the optimistic value", async () => {
+    const client = new QueryClient();
+    // 基础缓存缺失：确认接口始终返回 UNKNOWN，预算耗尽进入 UNKNOWN；
+    // 保留超时清理时没有服务端值可依据，仅移除覆盖、不写乐观值到基础缓存。
+    const api: Transport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const onRejected = vi.fn();
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], onRejected, 50);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    // 冻结的乐观值为点赞后的 likeCount=6，但基础缓存此前缺失
+    expect(client.getQueryData(interactionBaseKey("a", "p"))).toBeUndefined();
+    // 保留窗口超时：以服务端为准清理，但无服务端值——仅移除覆盖，不写乐观值
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
+    expect(client.getQueryData(interactionBaseKey("a", "p"))).toBeUndefined();
     expect(onRejected).not.toHaveBeenCalled();
   });
 
@@ -289,7 +310,7 @@ describe("UNKNOWN degraded state (ticket #214)", () => {
     client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
     await client.getQueryCache().notify({ type: "updated", query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!, action: { type: "success", data: serverValue } as never });
     expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
-    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false });
+    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false, status: "settled" });
   });
 
   it("cleans up with the server value when a base read disagrees with the frozen overlay", async () => {

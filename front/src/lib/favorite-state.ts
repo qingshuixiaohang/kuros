@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { beginInteraction, confirmInteraction, interactionKey, readInteraction, type InteractionOperation, type InteractionValue } from "./interaction-state";
+import { beginInteraction, confirmInteraction, interactionKey, readInteraction, type InteractionOperation, type InteractionStatus, type InteractionValue } from "./interaction-state";
 
 /**
  * 收藏状态机（工单 #212：收藏接入操作编号确认，与点赞同构）。
@@ -22,9 +22,12 @@ export function beginFavorite(client: QueryClient, userId: string, postId: strin
   return beginInteraction(client, "favorite", userId, postId, toFullFavorite(client, userId, postId, current), operationId);
 }
 
-export function readFavorite(client: QueryClient, userId: string, postId: string, fallback: FavoriteValue) {
-  const { favorited, favoriteCount, pending } = readInteraction(client, "favorite", userId, postId, toFullFavorite(client, userId, postId, fallback));
-  return { favorited, favoriteCount, pending };
+/** readFavorite 的返回形态：在两字段值上暴露 pending 与真实 status，供组件区分降级态。 */
+export type FavoriteRead = FavoriteValue & { pending: boolean; status: InteractionStatus };
+
+export function readFavorite(client: QueryClient, userId: string, postId: string, fallback: FavoriteValue): FavoriteRead {
+  const { favorited, favoriteCount, pending, status } = readInteraction(client, "favorite", userId, postId, toFullFavorite(client, userId, postId, fallback));
+  return { favorited, favoriteCount, pending, status };
 }
 
 export function confirmFavorite(client: QueryClient, userId: string, postId: string, operationId: string, value: FavoriteValue) {

@@ -16,6 +16,7 @@ describe("shared interaction state", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
   });
 
@@ -28,6 +29,7 @@ describe("shared interaction state", () => {
       likeCount: 5,
       favoriteCount: 4,
       pending: true,
+      status: "pending",
     });
   });
 
@@ -41,6 +43,7 @@ describe("shared interaction state", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 收藏尚未开始，读取回退到 base
     expect(readInteraction(client, "favorite", "user-a", "post-a", FAVORITE_BASE)).toEqual({
@@ -49,6 +52,7 @@ describe("shared interaction state", () => {
       likeCount: 5,
       favoriteCount: 3,
       pending: false,
+      status: "settled",
     });
     expect(interactionKey("like", "user-a", "post-a")).not.toEqual(interactionKey("favorite", "user-a", "post-a"));
   });
@@ -81,6 +85,7 @@ describe("shared interaction state", () => {
       likeCount: 5,
       favoriteCount: 9,
       pending: true,
+      status: "confirmed",
     });
   });
 
@@ -93,7 +98,7 @@ describe("shared interaction state", () => {
       operationId: "two",
       value: { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 },
       previous: LIKE_BASE,
-      pending: true,
+      status: "pending",
     });
     confirmInteraction(client, "like", "a", "p", "one", {
       liked: false,
@@ -107,6 +112,7 @@ describe("shared interaction state", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
   });
 
@@ -116,14 +122,14 @@ describe("shared interaction state", () => {
       const applied = { liked: true, favorited: false, likeCount: 7, favoriteCount: 0 };
       beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
       // pending：确认中，临时覆盖生效，pending=true
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "pending" });
       // confirmed：APPLIED 落库，临时覆盖仍保留防闪回，pending 仍为 true
       confirmInteraction(client, "like", "a", "p", "op", applied);
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ ...applied, pending: true });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ ...applied, pending: true, status: "confirmed" });
       // settled：权威数据已直写基础缓存，临时覆盖移除，以服务端数据为准，pending=false
       settleInteraction(client, "like", "a", "p", "op", applied);
       // 覆盖移除后读取回退到 fallback；真实组件传入的是已直写的基础缓存（含 APPLIED 值）
-      expect(readInteraction(client, "like", "a", "p", applied)).toEqual({ ...applied, pending: false });
+      expect(readInteraction(client, "like", "a", "p", applied)).toEqual({ ...applied, pending: false, status: "settled" });
     });
 
     it("writes APPLIED authoritative data to the base cache on settle", () => {
@@ -164,7 +170,7 @@ describe("shared interaction state", () => {
         operationId: "two",
         value: { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 },
         previous: LIKE_BASE,
-        pending: true,
+        status: "pending",
       });
       // 旧操作 "one" 的 APPLIED 直写被 operationId 守卫拒绝：不写基础缓存、不移除覆盖
       settleInteraction(client, "like", "a", "p", "one", { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 });
@@ -181,12 +187,12 @@ describe("shared interaction state", () => {
         operationId: "two",
         value: { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 },
         previous: LIKE_BASE,
-        pending: true,
+        status: "pending",
       });
       settleInteraction(client, "like", "a", "p", "one", { liked: true, favorited: false, likeCount: 7, favoriteCount: 0 });
       expect(client.getQueryData(["post-interactions", "p", "a"])).toBeUndefined();
       // 新操作的覆盖仍在
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true, status: "pending" });
     });
 
     it("lets a new operation start after a settled operation (terminal)", () => {
@@ -205,10 +211,27 @@ describe("shared interaction state", () => {
       beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
       markUnknownInteraction(client, "like", "a", "p", "op", { unknownAt: 1000 });
       // UNKNOWN：临时覆盖冻结，仍暴露用户刚才点击的值，pending 仍为 true（确认中语义）
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true, status: "unknown" });
       const saved = client.getQueryData<{ status: string; unknownAt?: number }>(interactionKey("like", "a", "p"));
       expect(saved?.status).toBe("unknown");
       expect(saved?.unknownAt).toBe(1000);
+    });
+
+    it("exposes unknown as a distinct status so components can distinguish the degraded state", () => {
+      const client = new QueryClient();
+      beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
+      markUnknownInteraction(client, "like", "a", "p", "op", { unknownAt: 1000 });
+      const read = readInteraction(client, "like", "a", "p", LIKE_BASE);
+      // 组件层能识别降级态：status 明确为 unknown，而非被折叠进 pending 布尔
+      expect(read.status).toBe("unknown");
+      // pending 仍为 true，保留 UI「确认中」的加载语义，不被破坏
+      expect(read.pending).toBe(true);
+    });
+
+    it("reports status settled when no overlay is present", () => {
+      const client = new QueryClient();
+      // 无临时覆盖：以基础值为准，状态为 settled，pending=false
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ ...LIKE_BASE, pending: false, status: "settled" });
     });
 
     it("lets a new operation take over the UNKNOWN state with a fresh operation id", () => {
@@ -254,12 +277,12 @@ describe("shared interaction state", () => {
         operationId: "two",
         value: { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 },
         previous: LIKE_BASE,
-        pending: true,
+        status: "pending",
       });
       // 旧 UNKNOWN 的校准被 operationId 守卫拒绝：不移除新操作的覆盖
       calibrateInteraction(client, "like", "a", "p", "one", LIKE_BASE);
       expect(client.getQueryData(interactionKey("like", "a", "p"))).not.toBeNull();
-      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true });
+      expect(readInteraction(client, "like", "a", "p", LIKE_BASE)).toEqual({ liked: false, favorited: false, likeCount: 5, favoriteCount: 0, pending: true, status: "pending" });
     });
 
     it("forces a server-value cleanup on timeout without judging the operation failed", () => {
@@ -271,7 +294,21 @@ describe("shared interaction state", () => {
       // 超时强制以服务端为准清理：基础缓存承载权威值，临时覆盖移除，pending=false
       expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual(serverValue);
       expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
-      expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false });
+      expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false, status: "settled" });
+    });
+
+    it("does not write the optimistic value to the base cache on timeout when no server value is available", () => {
+      const client = new QueryClient();
+      // 基础缓存缺失：超时清理没有服务端值可依据，仅移除临时覆盖，
+      // 不把冻结的乐观值当权威写回基础缓存（违反"以服务端为准"）。
+      beginInteraction(client, "like", "a", "p", LIKE_BASE, "op");
+      markUnknownInteraction(client, "like", "a", "p", "op", { unknownAt: 0 });
+      const cleared = calibrateInteraction(client, "like", "a", "p", "op", null, { expired: true });
+      expect(cleared).toBe(true);
+      // 临时覆盖移除，进入无覆盖状态
+      expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
+      // 关键：基础缓存未被乐观值污染，保持缺失——后续基础查询自然回填
+      expect(client.getQueryData(interactionBaseKey("a", "p"))).toBeUndefined();
     });
 
     it("does not accept a takeover operation id when the current overlay was settled away", () => {

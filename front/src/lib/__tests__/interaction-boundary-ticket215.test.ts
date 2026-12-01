@@ -101,6 +101,7 @@ describe("ticket #215 确认响应乱序（operationId 守卫）", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     expect(client.getQueryData(interactionBaseKey("u", "p"))).toBeUndefined();
   });
@@ -119,7 +120,7 @@ describe("ticket #215 确认响应乱序（operationId 守卫）", () => {
     settleInteraction(client, "like", "u", "p", "op-a", appliedA);
     // B 的 settled 权威结果不被 A 的晚到响应覆盖
     expect(client.getQueryData<InteractionValue>(interactionBaseKey("u", "p"))).toEqual(appliedB);
-    expect(readInteraction(client, "like", "u", "p", appliedB)).toEqual({ ...appliedB, pending: false });
+    expect(readInteraction(client, "like", "u", "p", appliedB)).toEqual({ ...appliedB, pending: false, status: "settled" });
   });
 });
 
@@ -145,6 +146,7 @@ describe("ticket #215 旧操作清理新状态", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
   });
 
@@ -169,6 +171,7 @@ describe("ticket #215 旧操作清理新状态", () => {
       likeCount: 5,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
   });
 });
@@ -202,6 +205,7 @@ describe("ticket #215 连续点赞/取消", () => {
       likeCount: 5,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 中间操作（点赞）的 APPLIED 乱序晚到：operationId 不匹配，守卫拒绝
     confirmInteraction(client, "like", "u", "p", "op-like", { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 });
@@ -213,6 +217,7 @@ describe("ticket #215 连续点赞/取消", () => {
       likeCount: 5,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 取消操作正常确认完成，界面与最后一次操作一致
     submit2.resolve();
@@ -225,6 +230,7 @@ describe("ticket #215 连续点赞/取消", () => {
       likeCount: 5,
       favoriteCount: 0,
       pending: false,
+      status: "settled",
     });
   });
 
@@ -256,6 +262,7 @@ describe("ticket #215 连续点赞/取消", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 中间操作（取消）的 APPLIED 乱序晚到，守卫拒绝
     confirmInteraction(client, "like", "u", "p", "op-unlike", { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 });
@@ -266,6 +273,7 @@ describe("ticket #215 连续点赞/取消", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 点赞操作确认完成，界面与最后一次操作一致
     submit2.resolve();
@@ -302,9 +310,10 @@ describe("ticket #215 账号切换隔离", () => {
       likeCount: 6,
       favoriteCount: 0,
       pending: true,
+      status: "pending",
     });
     // 账号 B 读取同一帖子：读不到账号 A 的临时覆盖，回退到自己的 base
-    expect(readInteraction(client, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(readInteraction(client, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false, status: "settled" });
     // 账号 A 的临时覆盖键与账号 B 的键不同
     expect(interactionKey("like", "userA", "p")).not.toEqual(interactionKey("like", "userB", "p"));
   });
@@ -335,7 +344,7 @@ describe("ticket #215 账号切换隔离", () => {
     // 账号 B 新建协调器并 restore：读不到账号 A 的记录
     const coordB = new InteractionCoordinator(clientB, "like", "userB", apiB, storage, []);
     coordB.restore();
-    expect(readInteraction(clientB, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(readInteraction(clientB, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false, status: "settled" });
     // 账号 B 未发起任何操作，key 未被写入
     expect(memory.has(keyB)).toBe(false);
   });
@@ -364,7 +373,7 @@ describe("ticket #215 账号切换隔离", () => {
     coordB.restore();
     expect(apiB.submit).not.toHaveBeenCalled();
     expect(apiB.query).not.toHaveBeenCalled();
-    expect(readInteraction(clientB, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(readInteraction(clientB, "like", "userB", "p", BASE)).toEqual({ ...BASE, pending: false, status: "settled" });
     // 账号 A 的 pending 操作仍在自己的 key 中，不影响账号 B
     const savedA = JSON.parse(memory.get(`kuros-interaction-operations-v1:like:userA`) ?? "[]");
     expect(savedA.some((r: { postId: string }) => r.postId === "p")).toBe(true);

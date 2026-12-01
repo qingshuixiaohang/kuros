@@ -66,6 +66,13 @@ describe("toGuide 的字段格式化", () => {
     expect(guide.likeCount).toBe(12345);
   });
 
+  test("收藏计数保留列表接口原始值，供 Feed 收藏交互使用", () => {
+    // 列表接口返回 favoriteCount，toGuide 必须透传，否则 Feed 收藏计数会退化为 0
+    // 与详情/个人中心不一致。
+    const guide = toGuide({ ...basePost, favoriteCount: 42 });
+    expect(guide.favoriteCount).toBe(42);
+  });
+
   test("replies 用 commentCount 原值（前端要拼「条」字，不能被 k/w 化）", () => {
     expect(toGuide({ ...basePost, commentCount: 3 }).replies).toBe(3);
   });

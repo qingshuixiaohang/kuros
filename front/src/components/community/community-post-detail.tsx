@@ -21,7 +21,7 @@ import { CommunityImageCarousel } from "@/components/community/community-carouse
 import { CommunityFollowButton } from "@/components/community/community-follow-button";
 import { CommunityAvatar } from "@/components/community/community-avatar";
 import { useCommentsQuery, useCreateCommentMutation, useDeleteCommentMutation, usePostInteractionsQuery } from "@/lib/community-queries";
-import { useSharedFavorite, useSharedLike } from "@/components/community/like-operations-provider";
+import { useFavoriteInteraction, useSharedLike } from "@/components/community/like-operations-provider";
 import { CommunityReportDialog } from "@/components/community/community-report-dialog";
 import { useCommunityDemo } from "@/components/community/community-interactions";
 import { ApiError, fetchPost, type ApiComment, type PostInteraction, type ReportTargetType } from "@/lib/api";
@@ -104,23 +104,15 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
     favorited: false,
   };
   const like = useSharedLike(postId, interaction);
-  const favorite = useSharedFavorite(postId, { favorited: interaction.favorited, favoriteCount: interaction.favoriteCount });
+  const favorite = useFavoriteInteraction(postId, { favorited: interaction.favorited, favoriteCount: interaction.favoriteCount });
   const display = { ...interaction, liked: like.liked, likeCount: like.likeCount, favorited: favorite.favorited, favoriteCount: favorite.favoriteCount };
-  async function change(kind: "like" | "favorite") {
+  function changeLike() {
     try {
-      if (kind === "like") {
-        if (!user) {
-          notify("登录后请再次点赞");
-          return;
-        }
-        if (!like.start()) notify("点赞暂不可用，请稍后重试");
-      } else {
-        if (!user) {
-          notify("登录后请再次收藏");
-          return;
-        }
-        if (!favorite.start()) notify("收藏暂不可用，请稍后重试");
+      if (!user) {
+        notify("登录后请再次点赞");
+        return;
       }
+      if (!like.start()) notify("点赞暂不可用，请稍后重试");
     } catch (error) {
       notify(error instanceof Error ? error.message : "操作失败，请稍后重试");
     }
@@ -149,7 +141,7 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
             type="button"
             onClick={() =>
               protect(() => {
-                void change("like");
+                changeLike();
               })
             }
             aria-label={display.liked ? "取消点赞" : "点赞"}
@@ -162,11 +154,7 @@ function PostReactionRail({ guide, postId }: { guide: Guide; postId: string }) {
             className={display.favorited ? "is-active is-bookmarked" : ""}
             disabled={favorite.pending}
             type="button"
-            onClick={() =>
-              protect(() => {
-                void change("favorite");
-              })
-            }
+            onClick={() => favorite.start()}
             aria-label={display.favorited ? "取消收藏" : "收藏"}
           >
             <Bookmark fill={display.favorited ? "currentColor" : "none"} size={27} />

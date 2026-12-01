@@ -13,11 +13,11 @@ describe("like confirmation", () => {
     const storage = { getItem: () => null, setItem: () => {} };
     const coordinator = new LikeCoordinator(client, "a", api, storage, []);
     coordinator.start("p", { liked: false, likeCount: 5 }, "op");
-    expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true });
+    expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true, status: "pending" });
     await coordinator.wait("p");
     // settled：APPLIED 权威数据直写基础缓存，临时覆盖移除，以服务端数据为准
     expect(client.getQueryData(["post-interactions", "p", "a"])).toMatchObject({ liked: true, likeCount: 7 });
-    expect(readLike(client, "a", "p", { liked: true, likeCount: 7 })).toEqual({ liked: true, likeCount: 7, pending: false });
+    expect(readLike(client, "a", "p", { liked: true, likeCount: 7 })).toEqual({ liked: true, likeCount: 7, pending: false, status: "settled" });
     expect(api.submit).toHaveBeenCalledWith("op", "p", true, expect.any(AbortSignal));
   });
 });
@@ -57,7 +57,7 @@ it("restores an accepted pending operation after refresh and does not submit aga
   const second = new LikeCoordinator(client, "a", api, storage, []);
   second.restore();
   await second.wait("p");
-  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true });
+  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true, status: "unknown" });
   expect(api.submit).toHaveBeenCalledTimes(1);
   const other = new QueryClient();
   new LikeCoordinator(other, "b", api, storage, []).restore();
@@ -71,7 +71,7 @@ it("rolls back an explicitly rejected first submission", async () => {
   const coordinator = new LikeCoordinator(client, "a", api, { getItem: () => null, setItem: () => {} }, []);
   coordinator.start("p", { liked: false, likeCount: 5 }, "op");
   await coordinator.wait("p");
-  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: false, likeCount: 5, pending: false });
+  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: false, likeCount: 5, pending: false, status: "settled" });
   expect(api.query).not.toHaveBeenCalled();
 });
 
@@ -94,7 +94,7 @@ it("ignores an in-flight stale read after an operation begins", async () => {
   await old;
   await coordinator.wait("p");
   expect(client.getQueryData(["post-interactions", "p", "a"])).toBeUndefined();
-  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true });
+  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true, status: "unknown" });
 });
 
 it("settles on the first APPLIED and does not keep reconciling a terminal operation", async () => {
@@ -112,7 +112,7 @@ it("settles on the first APPLIED and does not keep reconciling a terminal operat
   // settled 是终态：记录被移除，resume 不再对已 settled 的操作重复确认
   coordinator.resume();
   await coordinator.wait("p");
-  expect(readLike(client, "a", "p", { liked: true, likeCount: 6 })).toEqual({ liked: true, likeCount: 6, pending: false });
+  expect(readLike(client, "a", "p", { liked: true, likeCount: 6 })).toEqual({ liked: true, likeCount: 6, pending: false, status: "settled" });
   expect(api.query).toHaveBeenCalledTimes(1);
 });
 
@@ -133,7 +133,7 @@ it("does not send an operation whose ID cannot be saved for recovery", async () 
   );
   expect(coordinator.start("p", { liked: false, likeCount: 5 }, "op")).toBe(false);
   expect(api.submit).not.toHaveBeenCalled();
-  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: false, likeCount: 5, pending: false });
+  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: false, likeCount: 5, pending: false, status: "settled" });
 });
 
 it("settles the first operation terminally so a later rejected operation does not revert it", async () => {
@@ -151,7 +151,7 @@ it("settles the first operation terminally so a later rejected operation does no
   await coordinator.wait("p");
   // 第二个操作被拒：基础缓存权威值不被破坏，仍为第一个操作的 APPLIED 值
   expect(client.getQueryData(["post-interactions", "p", "a"])).toMatchObject({ liked: true, likeCount: 6 });
-  expect(readLike(client, "a", "p", { liked: true, likeCount: 6 })).toEqual({ liked: true, likeCount: 6, pending: false });
+  expect(readLike(client, "a", "p", { liked: true, likeCount: 6 })).toEqual({ liked: true, likeCount: 6, pending: false, status: "settled" });
 });
 
 it("ignores an old account response after its coordinator stops", async () => {
@@ -172,6 +172,6 @@ it("ignores an old account response after its coordinator stops", async () => {
   coordinator.stop();
   resolve({ status: "APPLIED", state: { postId: "p", liked: true, likeCount: 9 } });
   await coordinator.wait("p");
-  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true });
+  expect(readLike(client, "a", "p", { liked: false, likeCount: 5 })).toEqual({ liked: true, likeCount: 6, pending: true, status: "pending" });
   expect(readLike(client, "b", "p", { liked: false, likeCount: 5 }).pending).toBe(false);
 });

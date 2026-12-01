@@ -334,14 +334,15 @@ export class InteractionCoordinator {
   /**
    * UNKNOWN 超时：强制以服务端为准清理，不判操作失败、不提示用户。
    *
-   * 服务端权威值取自 post-interactions 基础缓存；若可读则以该值为准直写并移除
-   * 覆盖，若不可读则仅移除覆盖（临时覆盖只是乐观值，不阻塞用户后续操作）。
+   * 服务端权威值取自 post-interactions 基础缓存。可读则以该值为准直写并移除
+   * 覆盖；不可读（基础缓存缺失）则仅移除覆盖、不写基础缓存——冻结的乐观值不是
+   * 权威，写回会污染基础缓存，清理后由后续基础查询自然回填。
    */
   private expireUnknown(postId: string) {
     const record = this.records.get(postId);
     if (!record || record.operation.status !== "unknown") return;
-    const serverValue = this.client.getQueryData<InteractionValue | null>(interactionBaseKey(this.userId, postId));
-    if (calibrateInteraction(this.client, this.kind, this.userId, postId, record.operation.operationId, serverValue ?? record.operation.value, { expired: true }))
+    const serverValue = this.client.getQueryData<InteractionValue | null>(interactionBaseKey(this.userId, postId)) ?? null;
+    if (calibrateInteraction(this.client, this.kind, this.userId, postId, record.operation.operationId, serverValue, { expired: true }))
       this.clearRecord(postId);
   }
 
