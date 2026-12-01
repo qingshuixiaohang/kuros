@@ -1,0 +1,153 @@
+import { describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
+import { InteractionCoordinator } from "../interaction-coordinator";
+import { readInteraction, type InteractionValue } from "../interaction-state";
+import { ApiError, type InteractionOperationResult } from "../api";
+
+const BASE: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
+
+type Transport = {
+  submit: (id: string, postId: string, liked: boolean, signal: AbortSignal) => Promise<unknown>;
+  query: (id: string, signal: AbortSignal) => Promise<InteractionOperationResult>;
+};
+
+describe("favorite operation confirmation", () => {
+  it("keeps an accepted favorite operation until MySQL confirms it", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi
+        .fn()
+        .mockResolvedValue({
+          status: "APPLIED",
+          state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 },
+        }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", BASE, "op");
+    // 点击后即时反馈：favorited 立即翻转，pending=true
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({
+      liked: false,
+      favorited: true,
+      likeCount: 5,
+      favoriteCount: 1,
+      pending: true,
+    });
+    await coordinator.wait("p");
+    // 确认后用 APPLIED 权威数据（favoriteCount=7）落库
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({
+      liked: false,
+      favorited: true,
+      likeCount: 5,
+      favoriteCount: 7,
+      pending: false,
+    });
+    expect(api.submit).toHaveBeenCalledWith("op", "p", true, expect.any(AbortSignal));
+  });
+
+  it("submits the favorite operation with the caller-supplied operation id", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: false, likeCount: 5, favoriteCount: 0 } }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", BASE, "fav-op-123");
+    await coordinator.wait("p");
+    expect(api.submit).toHaveBeenCalledWith("fav-op-123", "p", true, expect.any(AbortSignal));
+  });
+
+  it("sends an unfavorite with liked=false meaning removed", async () => {
+    const client = new QueryClient();
+    const starting: InteractionValue = { liked: false, favorited: true, likeCount: 5, favoriteCount: 4 };
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: false, likeCount: 5, favoriteCount: 3 } }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", starting, "op");
+    await coordinator.wait("p");
+    // 收藏态为 true → 取消收藏提交 removed=false（与点赞语义一致：目标态布尔值）
+    expect(api.submit).toHaveBeenCalledWith("op", "p", false, expect.any(AbortSignal));
+  });
+});
+
+describe("like and favorite record isolation", () => {
+  it("does not let a favorite confirmation mutate the like record", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi
+        .fn()
+        .mockResolvedValue({
+          status: "APPLIED",
+          state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 9 },
+        }),
+    };
+    const favoriteCoordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    favoriteCoordinator.start("p", BASE, "fav-op");
+    await favoriteCoordinator.wait("p");
+
+    // 点赞记录未被收藏操作触碰，仍回退到 base
+    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({
+      liked: false,
+      favorited: false,
+      likeCount: 5,
+      favoriteCount: 0,
+      pending: false,
+    });
+  });
+
+  it("runs like and favorite confirmations on independent coordinators without cross-talk", async () => {
+    const client = new QueryClient();
+    const likeApi: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: true, favorited: false, likeCount: 8, favoriteCount: 0 } }),
+    };
+    const favApi: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 9 } }),
+    };
+    const like = new InteractionCoordinator(client, "like", "a", likeApi, { getItem: () => null, setItem: () => {} }, []);
+    const fav = new InteractionCoordinator(client, "favorite", "a", favApi, { getItem: () => null, setItem: () => {} }, []);
+    like.start("p", BASE, "like-op");
+    fav.start("p", BASE, "fav-op");
+    await like.wait("p");
+    await fav.wait("p");
+    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 8, favoriteCount: 0, pending: false });
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ liked: false, favorited: true, likeCount: 5, favoriteCount: 9, pending: false });
+  });
+});
+
+describe("favorite rejection path", () => {
+  it("rolls back an explicitly rejected first submission", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockRejectedValue(new ApiError(503, "INTERACTION_NOT_ACCEPTED")),
+      query: vi.fn(),
+    };
+    const onRejected = vi.fn();
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, [], onRejected);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false });
+    expect(api.query).not.toHaveBeenCalled();
+    expect(onRejected).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send an operation whose ID cannot be saved for recovery", async () => {
+    const client = new QueryClient();
+    const api: Transport = { submit: vi.fn(), query: vi.fn() };
+    const coordinator = new InteractionCoordinator(
+      client,
+      "favorite",
+      "a",
+      api,
+      { getItem: () => null, setItem: () => { throw new Error("quota"); } },
+      [],
+    );
+    expect(coordinator.start("p", BASE, "op")).toBe(false);
+    expect(api.submit).not.toHaveBeenCalled();
+    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false });
+  });
+});

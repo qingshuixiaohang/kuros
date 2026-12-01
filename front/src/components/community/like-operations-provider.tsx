@@ -3,11 +3,12 @@
 import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCommunityDemo } from "@/components/community/community-interactions";
-import { fetchLikeOperation, submitLikeOperation } from "@/lib/api";
-import { LikeCoordinator } from "@/lib/like-coordinator";
-import { likeKey, type LikeOperation, type LikeValue } from "@/lib/like-state";
+import { fetchFavoriteOperation, fetchLikeOperation, submitFavoriteOperation, submitLikeOperation } from "@/lib/api";
+import { InteractionCoordinator } from "@/lib/interaction-coordinator";
+import { favoriteKey, readFavorite, toFullFavorite, type FavoriteValue } from "@/lib/favorite-state";
+import { likeKey, readLike, toFullLike, type LikeValue } from "@/lib/like-state";
 
-type Manager = { userId: string; coordinator: LikeCoordinator };
+type Manager = { userId: string; like: InteractionCoordinator; favorite: InteractionCoordinator };
 const Context = createContext<React.RefObject<Manager | null> | null>(null);
 
 export function LikeOperationsProvider({ children }: { children: ReactNode }) {
@@ -17,27 +18,41 @@ export function LikeOperationsProvider({ children }: { children: ReactNode }) {
   const userId = user?.id;
   useEffect(() => {
     if (!userId) return;
-    const coordinator = new LikeCoordinator(
+    const storage = { getItem: (key: string) => window.localStorage.getItem(key), setItem: (key: string, value: string) => window.localStorage.setItem(key, value) };
+    const like = new InteractionCoordinator(
       client,
+      "like",
       userId,
       { submit: submitLikeOperation, query: fetchLikeOperation },
-      { getItem: (key) => window.localStorage.getItem(key), setItem: (key, value) => window.localStorage.setItem(key, value) },
+      storage,
       undefined,
       () => notify("点赞未受理，请稍后重试"),
     );
-    manager.current = { userId, coordinator };
-    coordinator.restore();
+    const favorite = new InteractionCoordinator(
+      client,
+      "favorite",
+      userId,
+      { submit: submitFavoriteOperation, query: fetchFavoriteOperation },
+      storage,
+      undefined,
+      () => notify("收藏未受理，请稍后重试"),
+    );
+    manager.current = { userId, like, favorite };
+    like.restore();
+    favorite.restore();
     let lastResume = 0;
     const resume = () => {
       if (Date.now() - lastResume < 5000) return;
       lastResume = Date.now();
-      coordinator.resume();
+      like.resume();
+      favorite.resume();
     };
     window.addEventListener("focus", resume);
     window.addEventListener("pointerdown", resume);
     return () => {
-      coordinator.stop();
-      if (manager.current?.coordinator === coordinator) manager.current = null;
+      like.stop();
+      favorite.stop();
+      if (manager.current?.like === like && manager.current?.favorite === favorite) manager.current = null;
       window.removeEventListener("focus", resume);
       window.removeEventListener("pointerdown", resume);
     };
@@ -48,21 +63,55 @@ export function LikeOperationsProvider({ children }: { children: ReactNode }) {
 export function useSharedLike(postId: string, fallback: LikeValue) {
   const { user } = useCommunityDemo();
   const manager = useContext(Context);
+  const client = useQueryClient();
   if (!manager) throw new Error("useSharedLike must be used inside LikeOperationsProvider");
   const userId = user?.id ?? "guest";
-  const { data } = useQuery<LikeOperation | null>({
+  // useQuery 订阅该缓存键，驱动临时覆盖变化时重新渲染；状态由 readLike 直接读缓存。
+  useQuery({
     queryKey: likeKey(userId, postId),
     queryFn: () => null,
     enabled: false,
     initialData: null,
     gcTime: Infinity,
   });
+  const read = readLike(client, userId, postId, fallback);
   return {
-    ...(data?.value ?? fallback),
-    pending: data?.pending ?? false,
+    ...read,
     start: () => {
       if (manager.current?.userId !== userId || !user || !postId) return false;
-      return manager.current.coordinator.start(postId, data?.value ?? fallback);
+      const { liked, likeCount } = read;
+      return manager.current.like.start(postId, toFullLike(client, userId, postId, { liked, likeCount }));
+    },
+  };
+}
+
+/**
+ * 收藏共享状态（工单 #212：收藏接入乐观更新 + 操作编号确认）。
+ *
+ * 与点赞同构：点击后即时反馈，确认走操作编号，零 Redis。收藏记录与点赞隔离，
+ * 各自独立缓存 key 与协调器。
+ */
+export function useSharedFavorite(postId: string, fallback: FavoriteValue) {
+  const { user } = useCommunityDemo();
+  const manager = useContext(Context);
+  const client = useQueryClient();
+  if (!manager) throw new Error("useSharedFavorite must be used inside LikeOperationsProvider");
+  const userId = user?.id ?? "guest";
+  // useQuery 订阅该缓存键，驱动临时覆盖变化时重新渲染；状态由 readFavorite 直接读缓存。
+  useQuery({
+    queryKey: favoriteKey(userId, postId),
+    queryFn: () => null,
+    enabled: false,
+    initialData: null,
+    gcTime: Infinity,
+  });
+  const read = readFavorite(client, userId, postId, fallback);
+  return {
+    ...read,
+    start: () => {
+      if (manager.current?.userId !== userId || !user || !postId) return false;
+      const { favorited, favoriteCount } = read;
+      return manager.current.favorite.start(postId, toFullFavorite(client, userId, postId, { favorited, favoriteCount }));
     },
   };
 }

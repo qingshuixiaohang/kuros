@@ -12,8 +12,7 @@ import { CommunityHeroCarousel, CommunityImageCarousel } from "@/components/comm
 import { useCommunityDemo } from "@/components/community/community-interactions";
 import { CommunityReportDialog } from "@/components/community/community-report-dialog";
 import { ApiError, fetchPostInteractionsBatch } from "@/lib/api";
-import { useFavoriteMutation } from "@/lib/community-queries";
-import { useSharedLike } from "@/components/community/like-operations-provider";
+import { useSharedFavorite, useSharedLike } from "@/components/community/like-operations-provider";
 import { useCommunityFeedQuery } from "@/lib/feed-queries";
 import { topicArtwork } from "@/lib/official-art";
 import { DEMO_AUTHOR_ID_BY_NAME, parsePostCount, toGuide } from "@/lib/post-view";
@@ -95,7 +94,7 @@ function PostCard({
   const interactionDisabled = interactionUnavailable || Boolean(postId && !interaction);
   const isBookmarked = interactionUnavailable ? false : interaction ? interaction.favorited : postId ? false : bookmarked.includes(guide.id);
   const like = useSharedLike(postId ?? "", { liked: interaction?.liked ?? false, likeCount: interaction?.likeCount ?? fallbackLikeCount });
-  const favoriteMutation = useFavoriteMutation(postId ?? "");
+  const favorite = useSharedFavorite(postId ?? "", { favorited: interaction?.favorited ?? false, favoriteCount: 0 });
   const menuWasOpen = useRef(false);
   useEffect(() => {
     if (menuWasOpen.current && !menuOpen) {
@@ -124,13 +123,20 @@ function PostCard({
             return;
           }
           if (!like.start()) notify("点赞暂不可用，请稍后重试");
-        } else await favoriteMutation.mutateAsync(interaction.favorited ? "unfavorite" : "favorite");
+        } else {
+          if (!user) {
+            notify("登录后请再次收藏");
+            return;
+          }
+          if (!favorite.start()) notify("收藏暂不可用，请稍后重试");
+        }
       } catch (error) {
         notify(error instanceof Error ? error.message : "操作失败，请稍后重试");
       }
     });
   }
   const isLiked = postId ? like.liked : liked.includes(guide.id);
+  const favorited = postId ? favorite.favorited : isBookmarked;
 
   const likeLabel = interaction || like.pending ? feedCount(like.likeCount) : guide.likes;
   const detailHref = `/guides/${guide.id}`;
@@ -172,7 +178,7 @@ function PostCard({
                 })}
               >
                 <button
-                  disabled={interactionDisabled}
+                  disabled={interactionDisabled || favorite.pending}
                   onClick={() => {
                     change("favorite");
                     setMenuOpen(false);
@@ -180,7 +186,7 @@ function PostCard({
                   role="menuitem"
                   type="button"
                 >
-                  {isBookmarked ? "取消收藏" : "收藏帖子"}
+                  {favorited ? "取消收藏" : "收藏帖子"}
                 </button>
                 <button
                   onClick={() => {

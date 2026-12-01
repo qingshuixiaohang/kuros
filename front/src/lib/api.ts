@@ -424,14 +424,6 @@ export async function fetchPostInteractionsBatch(postIds: string[]): Promise<Map
   return result;
 }
 
-export function favoritePost(postId: string) {
-  return ensureCsrfToken().then(() => request<PostInteraction>(`/api/v1/posts/${encodeURIComponent(postId)}/interactions/favorite`, { method: "POST" }));
-}
-
-export function unfavoritePost(postId: string) {
-  return ensureCsrfToken().then(() => request<PostInteraction>(`/api/v1/posts/${encodeURIComponent(postId)}/interactions/favorite`, { method: "DELETE" }));
-}
-
 export type ApiComment = {
   id: string;
   parentId: string | null;
@@ -523,18 +515,47 @@ export function logoutFromApi() {
   return request<void>("/api/v1/auth/logout", { method: "POST" });
 }
 
-export type LikeOperationResult = { status: "UNKNOWN" } | { status: "APPLIED"; state: { postId: string; liked: boolean; likeCount: number } };
+/**
+ * 互动操作确认结果（工单 #212）：点赞与收藏共用同一确认接口。
+ *
+ * APPLIED 的 state 直接来自后端 findOperation——查询 posts、post_likes、
+ * post_favorites 表落库完成态，不经 Redis，是权威快照。state 含点赞与收藏
+ * 的全部字段，但每个 kind 只读写自己那部分，互不污染。
+ */
+export type InteractionOperationResult =
+  | { status: "UNKNOWN" }
+  | {
+      status: "APPLIED";
+      state: { postId: string; liked: boolean; favorited: boolean; likeCount: number; favoriteCount: number };
+    };
 
-export async function submitLikeOperation(operationId: string, postId: string, liked: boolean, signal?: AbortSignal) {
+/** 复用同一交互操作接口提交互动操作，按目标态区分 LIKE/UNLIKE 或 FAVORITE/UNFAVORITE。 */
+async function submitInteractionOperation(operationId: string, postId: string, type: "LIKE" | "UNLIKE" | "FAVORITE" | "UNFAVORITE", signal?: AbortSignal) {
   await ensureCsrfToken();
   return request<unknown>("/api/v1/interaction-operations", {
     method: "POST",
-    body: JSON.stringify({ operationId, postId, type: liked ? "LIKE" : "UNLIKE" }),
+    body: JSON.stringify({ operationId, postId, type }),
     signal,
   });
 }
 
-export async function fetchLikeOperation(operationId: string, signal?: AbortSignal): Promise<LikeOperationResult> {
+/** 提交点赞操作：目标态为「已赞」。 */
+export function submitLikeOperation(operationId: string, postId: string, liked: boolean, signal?: AbortSignal) {
+  return submitInteractionOperation(operationId, postId, liked ? "LIKE" : "UNLIKE", signal);
+}
+
+/** 提交收藏操作：目标态为「已藏」（工单 #212：收藏改为操作编号确认，零 Redis）。 */
+export function submitFavoriteOperation(operationId: string, postId: string, favorited: boolean, signal?: AbortSignal) {
+  return submitInteractionOperation(operationId, postId, favorited ? "FAVORITE" : "UNFAVORITE", signal);
+}
+
+/**
+ * 按操作编号确认互动操作，返回 APPLIED 权威数据或 UNKNOWN。
+ *
+ * 点赞与收藏复用同一确认接口：确认路径只查 MySQL 操作记录，零 Redis 访问。
+ * state 校验包含点赞与收藏的计数字段，缺一不可——任何缺失都视为非法响应。
+ */
+export async function fetchInteractionOperation(operationId: string, signal?: AbortSignal): Promise<InteractionOperationResult> {
   const result = await request<unknown>(`/api/v1/interaction-operations/${encodeURIComponent(operationId)}`, { signal });
   if (!result || typeof result !== "object" || !("status" in result)) throw new Error("Invalid operation response");
   if (result.status === "UNKNOWN") return { status: "UNKNOWN" };
@@ -547,12 +568,33 @@ export async function fetchLikeOperation(operationId: string, signal?: AbortSign
     typeof result.state.postId === "string" &&
     "liked" in result.state &&
     typeof result.state.liked === "boolean" &&
+    "favorited" in result.state &&
+    typeof result.state.favorited === "boolean" &&
     "likeCount" in result.state &&
     typeof result.state.likeCount === "number" &&
     Number.isSafeInteger(result.state.likeCount) &&
-    result.state.likeCount >= 0
+    result.state.likeCount >= 0 &&
+    "favoriteCount" in result.state &&
+    typeof result.state.favoriteCount === "number" &&
+    Number.isSafeInteger(result.state.favoriteCount) &&
+    result.state.favoriteCount >= 0
   ) {
-    return { status: "APPLIED", state: { postId: result.state.postId, liked: result.state.liked, likeCount: result.state.likeCount } };
+    return {
+      status: "APPLIED",
+      state: {
+        postId: result.state.postId,
+        liked: result.state.liked,
+        favorited: result.state.favorited,
+        likeCount: result.state.likeCount,
+        favoriteCount: result.state.favoriteCount,
+      },
+    };
   }
   throw new Error("Invalid operation response");
 }
+
+/** 点赞确认（保留导出名，复用通用确认接口）。 */
+export const fetchLikeOperation = fetchInteractionOperation;
+
+/** 收藏确认（工单 #212：与点赞同构，复用通用确认接口）。 */
+export const fetchFavoriteOperation = fetchInteractionOperation;
