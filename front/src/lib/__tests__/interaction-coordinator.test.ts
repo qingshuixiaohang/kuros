@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { InteractionCoordinator } from "../interaction-coordinator";
-import { interactionBaseKey, readInteraction, type InteractionValue } from "../interaction-state";
+import { interactionBaseKey, interactionKey, readInteraction, type InteractionValue } from "../interaction-state";
 import { ApiError, type InteractionOperationResult } from "../api";
 
 const BASE: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
@@ -10,6 +10,9 @@ type Transport = {
   submit: (id: string, postId: string, liked: boolean, signal: AbortSignal) => Promise<unknown>;
   query: (id: string, signal: AbortSignal) => Promise<InteractionOperationResult>;
 };
+
+/** Transport 的 mock 形态：可访问 .mock 断言调用次数与入参。 */
+type MockedTransport = { submit: Mock<Transport["submit"]>; query: Mock<Transport["query"]> };
 
 describe("favorite operation confirmation", () => {
   it("keeps an accepted favorite operation until MySQL confirms it", async () => {
@@ -223,5 +226,114 @@ describe("APPLIED direct-write cleanup (ticket #213)", () => {
     await coordinator.wait("p");
     // 点赞字段保持基础缓存原值，收藏字段写入 APPLIED 权威值
     expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual({ liked: true, favorited: true, likeCount: 9, favoriteCount: 4 });
+  });
+});
+
+describe("UNKNOWN degraded state (ticket #214)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("enters UNKNOWN and stops polling once the confirmation budget is exhausted", async () => {
+    const client = new QueryClient();
+    // 确认接口始终返回 UNKNOWN：预算耗尽后应降级，不再无限重试
+    const api: MockedTransport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10, 20, 30], () => {});
+    coordinator.start("p", BASE, "op");
+    await vi.waitFor(() => expect(readInteraction(client, "like", "a", "p", BASE).pending).toBe(true));
+    // 跑完 3 轮预算，停止轮询
+    await coordinator.wait("p");
+    const status = (client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status;
+    expect(status).toBe("unknown");
+    // 冻结：临时覆盖保留用户点击的值
+    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 6, favoriteCount: 0, pending: true });
+    // 预算耗尽后不再发起确认请求
+    const queryCalls = api.query.mock.calls.length;
+    coordinator.resume();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(api.query.mock.calls.length).toBe(queryCalls);
+  });
+
+  it("forces a server-value cleanup on timeout without judging the operation failed", async () => {
+    const client = new QueryClient();
+    const serverValue: InteractionValue = { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 };
+    client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
+    const api: Transport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const onRejected = vi.fn();
+    // 预算一轮、保留时长 50ms
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], onRejected, 50);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    // 保留窗口超时：以服务端为准清理，不判失败、不提示用户
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual(serverValue);
+    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false });
+    expect(onRejected).not.toHaveBeenCalled();
+  });
+
+  it("calibrates to settled when a base read matches the frozen overlay", async () => {
+    const client = new QueryClient();
+    // 基础查询带回与临时状态一致的服务端值
+    const api: Transport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], () => {}, 10_000);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    // 用户刷新触发基础查询，服务端值与临时覆盖一致
+    const serverValue: InteractionValue = { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 };
+    client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
+    await client.getQueryCache().notify({ type: "updated", query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!, action: { type: "success", data: serverValue } as never });
+    expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
+    expect(readInteraction(client, "like", "a", "p", serverValue)).toEqual({ ...serverValue, pending: false });
+  });
+
+  it("cleans up with the server value when a base read disagrees with the frozen overlay", async () => {
+    const client = new QueryClient();
+    const api: Transport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], () => {}, 10_000);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    // 服务端权威值与本地乐观值不一致：以服务端为准清理
+    const serverValue: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
+    client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), serverValue);
+    await client.getQueryCache().notify({ type: "updated", query: client.getQueryCache().find({ queryKey: interactionBaseKey("a", "p") })!, action: { type: "success", data: serverValue } as never });
+    expect(client.getQueryData(interactionKey("like", "a", "p"))).toBeNull();
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual(serverValue);
+  });
+
+  it("lets a new operation take over the UNKNOWN state", async () => {
+    const client = new QueryClient();
+    const api: MockedTransport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], () => {}, 10_000);
+    coordinator.start("p", BASE, "op-one");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    // UNKNOWN 状态下用户继续操作：新操作直接写入新值、新 operationId
+    expect(coordinator.start("p", BASE, "op-two")).toBe(true);
+    const operation = client.getQueryData<{ operationId: string; status: string }>(interactionKey("like", "a", "p"));
+    expect(operation?.operationId).toBe("op-two");
+    expect(operation?.status).toBe("pending");
+    // 新操作被提交，旧 UNKNOWN 记录不再参与覆盖守卫
+    await coordinator.wait("p");
+    expect(api.submit.mock.calls.some((call) => call[0] === "op-two")).toBe(true);
+  });
+
+  it("keeps UNKNOWN records out of focus-resume so the budget is not silently re-spent", async () => {
+    const client = new QueryClient();
+    const api: MockedTransport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue({ status: "UNKNOWN" }) };
+    const coordinator = new InteractionCoordinator(client, "like", "a", api, { getItem: () => null, setItem: () => {} }, [10], () => {}, 10_000);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    expect((client.getQueryData(interactionKey("like", "a", "p")) as { status: string } | null)?.status).toBe("unknown");
+    const queryCalls = api.query.mock.calls.length;
+    coordinator.resume();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(api.query.mock.calls.length).toBe(queryCalls);
   });
 });

@@ -4,14 +4,14 @@ import { createContext, useContext, useEffect, useRef, type ReactNode } from "re
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCommunityDemo } from "@/components/community/community-interactions";
 import { fetchFavoriteOperation, fetchLikeOperation, submitFavoriteOperation, submitLikeOperation } from "@/lib/api";
-import { InteractionCoordinator } from "@/lib/interaction-coordinator";
+import { DEFAULT_UNKNOWN_RETENTION_MS, InteractionCoordinator } from "@/lib/interaction-coordinator";
 import { favoriteKey, readFavorite, toFullFavorite, type FavoriteValue } from "@/lib/favorite-state";
 import { likeKey, readLike, toFullLike, type LikeValue } from "@/lib/like-state";
 
 type Manager = { userId: string; like: InteractionCoordinator; favorite: InteractionCoordinator };
 const Context = createContext<React.RefObject<Manager | null> | null>(null);
 
-export function LikeOperationsProvider({ children }: { children: ReactNode }) {
+export function LikeOperationsProvider({ children, unknownRetentionMs = DEFAULT_UNKNOWN_RETENTION_MS }: { children: ReactNode; unknownRetentionMs?: number }) {
   const { user, notify } = useCommunityDemo();
   const client = useQueryClient();
   const manager = useRef<Manager | null>(null);
@@ -27,6 +27,7 @@ export function LikeOperationsProvider({ children }: { children: ReactNode }) {
       storage,
       undefined,
       () => notify("点赞未受理，请稍后重试"),
+      unknownRetentionMs,
     );
     const favorite = new InteractionCoordinator(
       client,
@@ -36,6 +37,7 @@ export function LikeOperationsProvider({ children }: { children: ReactNode }) {
       storage,
       undefined,
       () => notify("收藏未受理，请稍后重试"),
+      unknownRetentionMs,
     );
     manager.current = { userId, like, favorite };
     like.restore();
@@ -56,7 +58,7 @@ export function LikeOperationsProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("focus", resume);
       window.removeEventListener("pointerdown", resume);
     };
-  }, [client, userId, notify]);
+  }, [client, userId, notify, unknownRetentionMs]);
   return <Context.Provider value={manager}>{children}</Context.Provider>;
 }
 

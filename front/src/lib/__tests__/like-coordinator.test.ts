@@ -22,7 +22,7 @@ describe("like confirmation", () => {
   });
 });
 
-it("keeps an unknown delivery pending when a later retry is rejected", async () => {
+it("freezes an unknown delivery as UNKNOWN after the budget is spent instead of re-submitting", async () => {
   const client = new QueryClient();
   const { ApiError } = await import("../api");
   const api = {
@@ -34,8 +34,10 @@ it("keeps an unknown delivery pending when a later retry is rejected", async () 
   await coordinator.wait("p");
   coordinator.resume();
   await coordinator.wait("p");
+  // 工单 #214：预算耗尽进入 UNKNOWN，临时覆盖冻结，resume 不再重新提交——
+  // 不再无限重试，操作保持 pending（确认中语义）等待基础查询校准或超时清理。
   expect(readLike(client, "a", "p", { liked: false, likeCount: 5 }).pending).toBe(true);
-  expect(api.submit.mock.calls.map((call) => call[0])).toEqual(["op", "op"]);
+  expect(api.submit.mock.calls.map((call) => call[0])).toEqual(["op"]);
 });
 
 it("restores an accepted pending operation after refresh and does not submit again", async () => {
