@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { InteractionCoordinator } from "../interaction-coordinator";
-import { readInteraction, type InteractionValue } from "../interaction-state";
+import { interactionBaseKey, readInteraction, type InteractionValue } from "../interaction-state";
 import { ApiError, type InteractionOperationResult } from "../api";
 
 const BASE: InteractionValue = { liked: false, favorited: false, likeCount: 5, favoriteCount: 0 };
@@ -24,6 +24,7 @@ describe("favorite operation confirmation", () => {
         }),
     };
     const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    const applied = { liked: false, favorited: true, likeCount: 5, favoriteCount: 7 };
     coordinator.start("p", BASE, "op");
     // 点击后即时反馈：favorited 立即翻转，pending=true
     expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({
@@ -34,14 +35,10 @@ describe("favorite operation confirmation", () => {
       pending: true,
     });
     await coordinator.wait("p");
-    // 确认后用 APPLIED 权威数据（favoriteCount=7）落库
-    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({
-      liked: false,
-      favorited: true,
-      likeCount: 5,
-      favoriteCount: 7,
-      pending: false,
-    });
+    // 确认后用 APPLIED 权威数据（favoriteCount=7）直写基础缓存，临时覆盖移除
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toMatchObject(applied);
+    // settled 后用户可见状态以基础缓存（APPLIED 权威值）为准，无待确认
+    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false });
     expect(api.submit).toHaveBeenCalledWith("op", "p", true, expect.any(AbortSignal));
   });
 
@@ -114,8 +111,16 @@ describe("like and favorite record isolation", () => {
     fav.start("p", BASE, "fav-op");
     await like.wait("p");
     await fav.wait("p");
-    expect(readInteraction(client, "like", "a", "p", BASE)).toEqual({ liked: true, favorited: false, likeCount: 8, favoriteCount: 0, pending: false });
-    expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ liked: false, favorited: true, likeCount: 5, favoriteCount: 9, pending: false });
+    // 两类互动各自 settle 后合并进同一份基础缓存：点赞字段与收藏字段互不污染
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual({
+      liked: true,
+      favorited: true,
+      likeCount: 8,
+      favoriteCount: 9,
+    });
+    // 两类互动的临时覆盖都已移除，用户可见状态以基础缓存为准
+    expect(client.getQueryData(["interaction-operation-like", "a", "p"])).toBeNull();
+    expect(client.getQueryData(["interaction-operation-favorite", "a", "p"])).toBeNull();
   });
 });
 
@@ -149,5 +154,74 @@ describe("favorite rejection path", () => {
     expect(coordinator.start("p", BASE, "op")).toBe(false);
     expect(api.submit).not.toHaveBeenCalled();
     expect(readInteraction(client, "favorite", "a", "p", BASE)).toEqual({ ...BASE, pending: false });
+  });
+});
+
+describe("APPLIED direct-write cleanup (ticket #213)", () => {
+  it("writes the APPLIED authoritative data to the base cache after confirmation", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({
+        status: "APPLIED",
+        state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 },
+      }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    // 确认后用 APPLIED 权威数据直写 post-interactions 基础缓存（含 postId，与 PostInteraction 形状一致）
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual({
+      postId: "p",
+      liked: false,
+      favorited: true,
+      likeCount: 5,
+      favoriteCount: 7,
+    });
+  });
+
+  it("removes the temporary overlay after settling", async () => {
+    const client = new QueryClient();
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 } }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    const applied = { liked: false, favorited: true, likeCount: 5, favoriteCount: 7 };
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    // settled 终态：临时覆盖移除，用户可见状态以基础缓存权威数据为准
+    expect(client.getQueryData(["interaction-operation-favorite", "a", "p"])).toBeNull();
+    expect(readInteraction(client, "favorite", "a", "p", applied)).toEqual({ ...applied, pending: false });
+  });
+
+  it("does not trigger a refetch of post-interactions after confirmation", async () => {
+    const client = new QueryClient();
+    const invalidateQueries = vi.fn();
+    client.invalidateQueries = invalidateQueries;
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 7 } }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", BASE, "op");
+    await coordinator.wait("p");
+    // 移除 refetch 路径：确认后不触发任何查询失效，消除读到 Redis 旧数据的窗口
+    expect(invalidateQueries).not.toHaveBeenCalled();
+  });
+
+  it("only merges the confirmed kind into the base cache, preserving the other kind's fields", async () => {
+    const client = new QueryClient();
+    // 基础缓存已有点赞权威值，收藏确认只更新收藏字段
+    client.setQueryData<InteractionValue>(interactionBaseKey("a", "p"), { liked: true, favorited: false, likeCount: 9, favoriteCount: 0 });
+    const api: Transport = {
+      submit: vi.fn().mockResolvedValue(undefined),
+      query: vi.fn().mockResolvedValue({ status: "APPLIED", state: { postId: "p", liked: false, favorited: true, likeCount: 5, favoriteCount: 4 } }),
+    };
+    const coordinator = new InteractionCoordinator(client, "favorite", "a", api, { getItem: () => null, setItem: () => {} }, []);
+    coordinator.start("p", { liked: true, favorited: false, likeCount: 9, favoriteCount: 0 }, "op");
+    await coordinator.wait("p");
+    // 点赞字段保持基础缓存原值，收藏字段写入 APPLIED 权威值
+    expect(client.getQueryData<InteractionValue>(interactionBaseKey("a", "p"))).toEqual({ liked: true, favorited: true, likeCount: 9, favoriteCount: 4 });
   });
 });

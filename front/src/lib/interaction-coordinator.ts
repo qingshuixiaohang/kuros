@@ -1,18 +1,19 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { ApiError, type InteractionOperationResult } from "./api";
-import { beginInteraction, confirmInteraction, interactionKey, type InteractionKind, type InteractionOperation, type InteractionValue } from "./interaction-state";
+import { beginInteraction, confirmInteraction, interactionKey, settleInteraction, type InteractionKind, type InteractionOperation, type InteractionValue } from "./interaction-state";
 
 /**
- * 通用互动协调器（工单 #212：抽象 LikeCoordinator/LikeState 为通用框架）。
+ * 通用互动协调器（工单 #212 抽象、#213 三态流转与 APPLIED 直写清理）。
  *
  * 点赞与收藏复用同一提交 + 操作编号确认的状态机：submit 携带操作编号（后端
  * 返回 202 受理）+ fetchOperation 按操作编号确认，确认走 MySQL 操作记录、
  * 零 Redis。两类互动的缓存 key、操作记录、临时覆盖由 kind 隔离——每个 kind
  * 一份独立 records Map 与 jobs Map，互不污染。
  *
- * 本工单保持现状的 pending 布尔两态；三态流转（pending→confirmed→settled）、
- * APPLIED 直写清理、UNKNOWN 预算是后续工单范围，此处的执行与守卫结构为扩展
- * 预留空间。
+ * 确认到 APPLIED 后走三态生命周期：confirm（落库，临时覆盖保留防闪回）→
+ * settle（APPLIED 权威数据直写 post-interactions 基础缓存，移除临时覆盖）。
+ * 不触发 refetch、不依赖 staleTime、不增加 Redis 查询。UNKNOWN 预算、有界
+ * 保留、新操作取代是后续工单范围，此处的执行与守卫结构为其预留空间。
  */
 export type Transport = {
   submit: (id: string, postId: string, target: boolean, signal: AbortSignal) => Promise<unknown>;
@@ -66,7 +67,8 @@ export class InteractionCoordinator {
           typeof item.ambiguous !== "boolean" ||
           !item.operation ||
           typeof item.operation.operationId !== "string" ||
-          typeof item.operation.pending !== "boolean" ||
+          typeof item.operation.status !== "string" ||
+          (item.operation.status !== "pending" && item.operation.status !== "confirmed" && item.operation.status !== "settled") ||
           typeof item.operation.value?.liked !== "boolean" ||
           typeof item.operation.value?.favorited !== "boolean" ||
           typeof item.operation.value?.likeCount !== "number" ||
@@ -109,7 +111,7 @@ export class InteractionCoordinator {
   }
 
   resume() {
-    for (const [postId, record] of this.records) if (record.operation.pending || record.accepted) this.run(postId);
+    for (const [postId, record] of this.records) if (record.operation.status !== "settled") this.run(postId);
   }
 
   wait(postId: string) {
@@ -139,7 +141,7 @@ export class InteractionCoordinator {
     if (
       prior &&
       typeof prior.operationId === "string" &&
-      prior.pending === false &&
+      (prior.status === "confirmed" || prior.status === "settled") &&
       typeof prior.value?.liked === "boolean" &&
       typeof prior.value?.favorited === "boolean" &&
       typeof prior.value?.likeCount === "number" &&
@@ -158,29 +160,28 @@ export class InteractionCoordinator {
   private async execute(postId: string) {
     const saved = this.records.get(postId);
     if (!saved) return;
-    if (!saved.operation.pending) {
+    // 已确认（confirmed）的操作：再次确认并完成 settle 直写清理。
+    if (saved.operation.status === "confirmed") {
       if (!saved.accepted) return;
       try {
         const id = saved.operation.operationId;
         const result = await this.api.query(id, AbortSignal.any([this.abort.signal, AbortSignal.timeout(8000)]));
-        const current = this.client.getQueryData<InteractionOperation>(interactionKey(this.kind, this.userId, postId));
+        const current = this.client.getQueryData<InteractionOperation | null>(interactionKey(this.kind, this.userId, postId));
         if (
           !this.abort.signal.aborted &&
           current &&
-          !current.pending &&
           current.operationId === id &&
           result.status === "APPLIED" &&
           result.state &&
           result.state.postId === postId &&
           validApplied(this.kind, result.state)
         ) {
-          // 按 kind 合并 APPLIED 权威数据，保留其他互动字段，避免跨类污染
-          const merged: InteractionValue =
-            this.kind === "like"
-              ? { liked: result.state.liked, favorited: current.value.favorited, likeCount: result.state.likeCount, favoriteCount: current.value.favoriteCount }
-              : { liked: current.value.liked, favorited: result.state.favorited, likeCount: current.value.likeCount, favoriteCount: result.state.favoriteCount };
-          saved.operation = { ...current, value: merged };
-          this.client.setQueryData(interactionKey(this.kind, this.userId, postId), saved.operation);
+          // 三态流转补齐：confirm（幂等，状态已是 confirmed 则保持）→ settle
+          // （APPLIED 权威数据直写基础缓存，移除临时覆盖）。operationId 守卫
+          // 挡住乱序的旧响应覆盖新操作。
+          confirmInteraction(this.client, this.kind, this.userId, postId, id, result.state);
+          settleInteraction(this.client, this.kind, this.userId, postId, id, result.state);
+          this.records.delete(postId);
           this.save();
         }
       } catch {
@@ -220,10 +221,13 @@ export class InteractionCoordinator {
         const result = await this.api.query(id, AbortSignal.any([this.abort.signal, AbortSignal.timeout(8000)]));
         if (this.abort.signal.aborted) return;
         if (result.status === "APPLIED" && result.state && result.state.postId === postId && validApplied(this.kind, result.state)) {
+          // 三态流转：先 confirm（APPLIED 落库，临时覆盖保留防闪回），再 settle
+          // （APPLIED 权威数据直写 post-interactions 基础缓存，移除临时覆盖）。
+          // 不触发 refetch、不依赖 staleTime，消除 refetch 读到 Redis 旧数据的窗口。
           confirmInteraction(this.client, this.kind, this.userId, postId, id, result.state);
-          saved.operation = this.client.getQueryData<InteractionOperation>(interactionKey(this.kind, this.userId, postId))!;
+          settleInteraction(this.client, this.kind, this.userId, postId, id, result.state);
+          this.records.delete(postId);
           this.save();
-          void this.client.invalidateQueries({ queryKey: ["post-interactions", postId] });
           return;
         }
       } catch {
