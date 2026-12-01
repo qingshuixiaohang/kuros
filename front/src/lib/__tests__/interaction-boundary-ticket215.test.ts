@@ -9,6 +9,7 @@ import {
   interactionKey,
   readInteraction,
   settleInteraction,
+  type InteractionOperation,
   type InteractionValue,
 } from "../interaction-state";
 import type { InteractionOperationResult } from "../api";
@@ -45,7 +46,7 @@ function applied(postId: string, liked: boolean, likeCount: number, favorited = 
 describe("ticket #215 提交响应乱序", () => {
   it("同帖第一个操作 submit 未响应时，第二个操作被 pending 互斥拒绝，提交不会乱序", async () => {
     const client = new QueryClient();
-    const submitA = deferred<unknown>();
+    const submitA = deferred<void>();
     const api: Transport = { submit: vi.fn(() => submitA.promise), query: vi.fn() };
     const coordinator = new InteractionCoordinator(client, "like", "u", api, noStorage, []);
     expect(coordinator.start("p", BASE, "op-a")).toBe(true);
@@ -60,8 +61,8 @@ describe("ticket #215 提交响应乱序", () => {
 
   it("跨帖并行提交乱序：第一个 submit 响应晚于第二个到达，前端各自状态不受影响", async () => {
     const client = new QueryClient();
-    const submitA = deferred<unknown>();
-    const submitB = deferred<unknown>();
+    const submitA = deferred<void>();
+    const submitB = deferred<void>();
     const queryA = deferred<InteractionOperationResult>();
     const queryB = deferred<InteractionOperationResult>();
     const api: Transport = {
@@ -155,7 +156,7 @@ describe("ticket #215 旧操作清理新状态", () => {
     // 旧操作进入 UNKNOWN（预算耗尽、冻结）
     beginInteraction(client, "like", "u", "p", BASE, "op-old");
     // 手动推进到 unknown 态
-    client.setQueryData<{ operationId: string; status: string; value: InteractionValue }>(
+    client.setQueryData<InteractionOperation>(
       interactionKey("like", "u", "p"),
       { operationId: "op-old", status: "unknown", value: { liked: true, favorited: false, likeCount: 6, favoriteCount: 0 }, previous: BASE },
     );
@@ -180,8 +181,8 @@ describe("ticket #215 连续点赞/取消", () => {
   it("连续点赞又取消：界面状态与最后一次操作一致，不被中间操作确认结果干扰", async () => {
     const client = new QueryClient();
     // 模拟中间操作的确认响应（点赞 APPLIED）乱序到达时，不应污染最终取消操作
-    const submit1 = deferred<unknown>();
-    const submit2 = deferred<unknown>();
+    const submit1 = deferred<void>();
+    const submit2 = deferred<void>();
     const query1 = deferred<InteractionOperationResult>();
     const query2 = deferred<InteractionOperationResult>();
     const api: Transport = {
@@ -236,8 +237,8 @@ describe("ticket #215 连续点赞/取消", () => {
 
   it("连续取消又点赞：界面状态与最后一次操作一致，中间操作确认不干扰", async () => {
     const client = new QueryClient();
-    const submit1 = deferred<unknown>();
-    const submit2 = deferred<unknown>();
+    const submit1 = deferred<void>();
+    const submit2 = deferred<void>();
     const query1 = deferred<InteractionOperationResult>();
     const query2 = deferred<InteractionOperationResult>();
     const api: Transport = {
@@ -284,7 +285,7 @@ describe("ticket #215 连续点赞/取消", () => {
 
   it("连续操作被 pending 互斥串行化：确认中无法发起下一个同 kind 操作", async () => {
     const client = new QueryClient();
-    const submit1 = deferred<unknown>();
+    const submit1 = deferred<void>();
     const api: Transport = { submit: vi.fn(() => submit1.promise), query: vi.fn(() => Promise.resolve(applied("p", true, 6))) };
     const coordinator = new InteractionCoordinator(client, "like", "u", api, noStorage, []);
     coordinator.start("p", BASE, "op-1");
@@ -359,7 +360,7 @@ describe("ticket #215 账号切换隔离", () => {
     };
     const clientA = new QueryClient();
     const clientB = new QueryClient();
-    const submitA = deferred<unknown>();
+    const submitA = deferred<void>();
     const apiA: Transport = { submit: vi.fn(() => submitA.promise), query: vi.fn(() => Promise.resolve(applied("p", true, 6))) };
     const apiB: Transport = { submit: vi.fn().mockResolvedValue(undefined), query: vi.fn().mockResolvedValue(applied("p", false, 5)) };
 
