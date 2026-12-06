@@ -21,7 +21,7 @@ Run a periodic reconciliation sweep over published posts. Preserve existing Redi
 
 - The sweep covers posts whose status is `PUBLISHED`; a deleted or otherwise non-public post is not scanned.
 - The sweep repairs MySQL denormalized counts from existing Redis realtime counts. It backfills a missing Redis count from relationship rows, but never overwrites a present Redis count with a relationship-table snapshot because RocketMQ projection can lag behind the realtime write.
-- Database count updates use a version advanced by every interaction projection. If an interaction projection changes the column during repair, including an ABA count transition, the sweep leaves that newer state intact and retries on a later pass.
+- Database count updates use a version advanced by every interaction projection. If an interaction projection changes the column during repair, including an ABA count transition, the sweep leaves that newer state intact and retries on a later pass. In `window` mode the version is advanced at most once per post and kind per window; a window with zero net change does not advance it, so the existing ABA guard remains meaningful.
 - The sweep uses keyset pagination ordered by post ID and a configurable batch size, rather than offset pagination or an all-posts collection.
 - A configurable fixed delay and initial delay control scheduling. The default schedule starts five minutes after application startup and repeats every 24 hours.
 - A named Redis lock coordinates replicas. The watchdog renews the lock while the scan runs; if renewal reports ownership loss or errors, the scan stops at the next safe boundary.

@@ -125,6 +125,8 @@
 响应格式，不能在投递结果未知后安全地跨请求重用操作编号。客户端迁移应优先使用新接口或该请求头。
 可靠性前提、故障恢复和未满足的保留期验收见 [互动可靠性说明](interaction-reliability.md)。
 
+`app.interaction.window.mode` 的 `window` / `drain` 是服务端投影优化，不改变本节的请求、响应、状态码、`operationId` 语义或 `APPLIED`/`UNKNOWN` 查询契约；窗口提交前的操作仍按原语义查询为 `UNKNOWN`。
+
 ## 7. 用户资料
 
 | 方法 | 路径 | 说明 |

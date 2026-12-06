@@ -1,6 +1,6 @@
 # 互动受理和恢复的边界
 
-适用范围为 #185 和 #188 的后端变更。HTTP 入口不使用 transactional outbox。
+适用范围为 #185、#188 与互动窗口聚合的后端变更。HTTP 入口不使用 transactional outbox。
 RocketMQ 单 Broker 的确认以 `SYNC_FLUSH` 为前提；Compose 中已设置该值，其他部署必须自行保证相同配置。
 同步发送只有 `SEND_OK` 才表示已确认，刷盘超时或连接中断等结果不明的情况返回未知。单 Broker 的确认不提供副本容灾。
 
@@ -31,6 +31,18 @@ RocketMQ 单 Broker 的确认以 `SYNC_FLUSH` 为前提；Compose 中已设置�
 `POST /api/v1/admin/interaction-failures/{operationId}/retry` 从保存的记录恢复该任务；同帖消费在任务暂停期间被阻止。
 失败会写入服务日志，运维应监控该表的 `PAUSED` 记录及 RocketMQ 消费积压。数据库不可用导致无法记录失败时，
 消费者继续暂停并记录日志，不确认该消息。
+
+## 窗口聚合模式（window / drain）
+
+适用范围为 `app.interaction.window.mode` 的 `window` 与 `drain` 分支；默认 `legacy` 保持逐消息路径不变。
+
+- 消费者先向 `interaction_event_inbox` 插入 `PENDING` 行，插入提交后才返回 `SUCCESS`；重复投递由 `operation_id` 唯一约束吸收，业务身份不一致返回冲突，不确认该消息。
+- `InteractionWindowAggregator` 按墙钟周期取 `PENDING` 且 `next_attempt_at <= now` 的行，按 `post_id` 分组，每组一个事务。组内先按 `inbox.id` 折叠每个用户的关系最终状态，再按 kind 计算净变化，计数列每个 kind 最多更新一次。
+- 每组事务内写 `interaction_operations` 并把对应 inbox 行标记 `APPLIED`；事务提交后才失效 Redis，并清理 `cache_pending`。缓存失效失败不回滚已提交的业务，保留 `cache_pending=true` 由 `recoverPending()` 继续处理。
+- 整组失败后按事件前缀逐条提交；第一条失败事件累加 `attempts` 并设置 `next_attempt_at`，达到 `max-attempts` 后通过 `pauseEvent` 在同一事务内写入 `interaction_failures(PAUSED)` 并标记 inbox 行 `PAUSED`。该帖后续事件保持 `PENDING`，聚合器跳过该帖子，其他帖子继续处理。
+- `drain` 在消费者 `append` 后立即调用 `flushPost(postId)` 做一次尽力应用；`append` 已提交即安全 ack，即使本次应用失败也由定时聚合器重试，不靠 broker 重投阻塞队列。`window` 由定时调度触发；两者共用 Redis 单飞锁。
+- 运维应监控 `interaction.window.pending.count`、`interaction.window.oldest.pending.age.ms`、`interaction.window.paused.count` 和 `interaction.window.flush.duration`。`PAUSED` 帖子的恢复仍使用上面的管理员入口；恢复前会先应用该帖更早的 PENDING 行，保持同帖顺序。
+- 该模式增加一次 inbox `INSERT` 和最长约一个调度周期的投影延迟；不改变 HTTP API、操作编号 `APPLIED`/`UNKNOWN` 语义或 `PostInteractionResponse` 字段。真实 MySQL/Redis/RocketMQ 崩溃与对照测量需要 Docker/CI，本机未执行。
 
 ## Broker 侧消息清理：已实测的边界
 

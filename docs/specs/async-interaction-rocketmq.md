@@ -2,6 +2,8 @@
 
 > 关联：ADR `docs/adr/0004-async-interaction-rocketmq.md`；术语见 `GLOSSARY.md`（互动 / 热点内容 / 实时计数）。
 > 遵循 GLOSSARY.md L169「切片定义模式（强制）」四段式：① 难点叙事 → ② 方案选型 → ③ 功能载体 → ④ 验证与叙事。
+>
+> **当前实现说明（2026-12-06 修订）**：消费端已迁移为原生 `DefaultMQPushConsumer` + `MessageListenerOrderly`，不再使用 Spring Cloud Stream function / `StreamBridge` / binder 死信配置；生产端使用原生 `DefaultMQProducer`。本文档保留当时的选型对比作为历史背景，当前代码事实以 [README 的 RocketMQ 配置](../../README.md) 与 `InteractionStreamConfig` / `RocketMqInteractionEventPublisher` 为准。窗口聚合的增量设计见 [interaction-window-aggregation](interaction-window-aggregation.md)。
 
 ---
 
@@ -23,7 +25,7 @@
 
 ### 规模假设
 
-以「一个热点内容在短时间内被大量不同用户并发点赞 / 收藏」为演示场景；收益以**可验证的结构性指标**佐证（写路径不再同步 `UPDATE posts`、同一帖计数变更串行到单队列、MQ 不可用时同步降级不丢），**不做无压测依据的 TPS/RT 数字表述**（性能对比留可选压测，交用户执行）。
+以「一个热点内容在短时间内被大量不同用户并发点赞 / 收藏」为演示场景；收益以**可验证的结构性指标**佐证（写路径不再同步 `UPDATE posts`、同一帖计数变更串行到单队列、异步关闭时直接投影不丢），**不做无压测依据的 TPS/RT 数字表述**（性能对比留可选压测，交用户执行）。
 
 ---
 
@@ -46,7 +48,7 @@
 
 | 候选 | 结论 | 理由 |
 |---|---|---|
-| **`spring-cloud-starter-stream-rocketmq`（`com.alibaba.cloud`，SCA 2025.1.0.0）** | **选定** | 与现有 SCA 栈（Nacos discovery/config）版本对齐；已适配 Spring Boot 4.0 / Spring 7；Spring Cloud Stream function 模型（`StreamBridge` 发送 + `Consumer<T>` 消费），binder 屏蔽底层 client 细节 |
+| **`spring-cloud-starter-stream-rocketmq` 提供的 `rocketmq-client`** | **当前使用** | 依赖版本与 SCA 栈对齐；应用直接使用其中的原生 `DefaultMQProducer` / `DefaultMQPushConsumer`，不再装配 Spring Cloud Stream function 或 binder 消费绑定 |
 | `rocketmq-spring-boot-starter` 2.3.x | 拒 | 面向 Boot 3.x / Spring 6，对 Spring 7 无官方适配保证，版本风险高 |
 
 > 实际捆绑的 rocketmq-client 版本以 `mvn dependency:tree` 为准；若触发 Spring Cloud 兼容校验失败，沿用项目先例 `spring.cloud.compatibility-verifier.enabled=false`。
@@ -84,7 +86,7 @@
    b. **回填保障**：若计数 key / 状态 key miss，则从 DB 回填基线（见 3.1）。仅 Redis 冷时触发；热路径命中不读 DB。
    c. 翻转判定 + SET 新状态 + 条件 INCR/DECR 计数。
    d. **发 MQ 事件**到 `post-interaction-topic`，顺序消息、分区键 = `postId`。
-   e. **发送失败 → 同步降级**：锁内 `TransactionTemplate` 执行原同步写路径（`existsById` + `save`/`delete` 关系行 + `increment/decrementCount`），保证互动不丢；Redis 已前置，降级只补 DB。
+   e. **发送结果处理**：`REJECTED` / `UNKNOWN` 返回明确错误并保留操作编号供查询或重试，不做自动同步回退；只有 `app.interaction.async.enabled=false` 时 `InteractionEventPublisher` 返回 `DISABLED`，才在锁内直接调用 `InteractionProjectionService.apply` 完成同步落库。
    f. 返回 `PostInteractionResponse`（值取自 **Redis 实时读源**）。
 3. 释放锁。
 
@@ -104,13 +106,11 @@ InteractionEvent {
 
 ### 3.4 消费端（顺序消费，幂等落库）
 
-- `Consumer<InteractionEvent>`（Spring Cloud Stream function），binding destination = `post-interaction-topic`，**顺序消费**（同一 postId 落同一队列、单线程串行）。
-- 事务内幂等落库：
-  - LIKE → `if (!existsById) { save(PostLike); incrementLikeCount(postId); }`
-  - UNLIKE → `if (existsById) { deleteById; decrementLikeCount(postId); }`
-  - FAVORITE / UNFAVORITE 同理（`favorite` 计数列）。
-- **幂等保证**：`existsById` + 复合主键 → 重复消费 / 重投不会重复计数（LIKE 时若关系行已存在则跳过 increment）。
-- **重试 + 死信**：Spring Cloud Stream `max-attempts` + RocketMQ 原生重试；多次失败进死信队列 `%DLQ%{consumerGroup}`。
+- `DefaultMQPushConsumer` + `MessageListenerOrderly`，订阅 `post-interaction-topic`，**顺序消费**（同一 postId 落同一队列、单线程串行）。消费者组为 `interaction-consumer-group`。
+- `legacy` 模式在事务内幂等落库：LIKE → 若关系不存在则插入并 `incrementLikeCount`；UNLIKE → 若关系存在则删除并 `decrementLikeCount`；FAVORITE / UNFAVORITE 同理。
+- **幂等保证**：`interaction_operations.operation_id` 先查 + `post_likes` / `post_favorites` 复合主键；重复消费 / 重投不会重复计数。
+- **重试与暂停**：消费失败返回 `SUSPEND_CURRENT_QUEUE_A_MOMENT`，由 RocketMQ 重投；超过 `maxReconsumeTimes` 后把失败写入 `interaction_failures(PAUSED)` 并继续暂停该队列，由管理员恢复。没有 binder 的 `%DLQ%` 自动死信配置。
+- **窗口模式**：`window` / `drain` 下消费者只把事件写入 `interaction_event_inbox`，由 `InteractionWindowAggregator` 应用；详见 [interaction-window-aggregation](interaction-window-aggregation.md)。
 
 ### 3.5 读路径（互动快照）
 
@@ -119,13 +119,12 @@ InteractionEvent {
 
 ### 3.6 基础设施
 
-- **依赖**：`kuros-backend/pom.xml` 加 `spring-cloud-starter-stream-rocketmq`（SCA BOM 管版本）。
+- **依赖**：`kuros-backend/pom.xml` 保留 `spring-cloud-starter-stream-rocketmq` 以取得版本受管的 `rocketmq-client`，但应用不装配 binder / Stream function。
 - **配置**（`application.properties`）：
-  - `spring.cloud.stream.rocketmq.binder.name-server=<namesrv>:9876`
-  - `spring.cloud.stream.bindings.<consumerBinding>.destination=post-interaction-topic` / `.group=interaction-consumer-group`
-  - `spring.cloud.function.definition=<consumerFunction>`
-  - 顺序消息：producer 端 orderly + 分区键 postId（精确配置以 binder 文档为准）
-  - `spring.cloud.stream.bindings.<consumerBinding>.consumer.max-attempts`
+  - `spring.cloud.stream.rocketmq.binder.name-server=<namesrv>:9876`（沿用现有配置键给原生 producer/consumer 读取地址）
+  - `app.interaction.async.enabled=true` 启用异步链路；`app.interaction.window.mode=legacy|window|drain`
+  - `app.interaction.window.flush-interval-ms` / `batch-size` / `lock-ttl-seconds` / `max-attempts`
+  - 顺序消息：producer 使用 `DefaultMQProducer.send(message, selector, postId, timeout)` 按 postId 选择队列；consumer 使用 `MessageListenerOrderly`。
 - **compose**（8 → 11 服务）：
   - `rocketmq-namesrv`：`apache/rocketmq:5.3.x`，`sh mqnamesrv`，9876。
   - `rocketmq-broker`：`apache/rocketmq:5.3.x`，`sh mqbroker -n rocketmq-namesrv:9876`，配 `brokerIP1` + `autoCreateTopicEnable=true`，端口 10909/10911/10912。
@@ -142,8 +141,8 @@ InteractionEvent {
 |---|---|---|---|
 | MockMvc HTTP | `POST/DELETE /api/v1/posts/{id}/interactions/{like,favorite}` | 端到端断言即时反馈（Redis 实时值） | **复用**（`KurosBackendApplicationTests`） |
 | 最终一致轮询 | 测试辅助 await/poll DB | 异步落库后断言 DB 计数 / 关系收敛 | 新增（辅助工具，优先复用现有栈，必要时引入 Awaitility） |
-| 消费端单元 | 直接调用 `Consumer<InteractionEvent>` | 幂等落库 / 计数正确性（绕过 MQ 传输） | 新增 |
-| 降级路径 | mock/spy `StreamBridge` 发送抛异常 | 断言同步降级落库不丢 | 新增（注入点） |
+| 消费端单元 | 直接调用 `InteractionProjectionService.apply` / `applyWindow` | 幂等落库 / 计数正确性（绕过 MQ 传输） | 新增 |
+| 异步关闭路径 | mock/spy `InteractionEventPublisher` 返回 `DISABLED` | 断言直接调用投影落库不丢 | 新增（注入点） |
 | RocketMQ Testcontainers | 真实 namesrv+broker 容器 | 端到端「点赞→发消息→顺序消费→DB 最终一致」 | 新增（**耗时，交用户/CI 执行**） |
 
 ### 4.2 测试改造与新增
@@ -154,16 +153,16 @@ InteractionEvent {
   2. 重复点赞幂等：多次 POST → Redis 计数只 +1、DB 关系一行、消费不重复计数。
   3. 取消点赞 / 收藏 / 取消收藏对称。
   4. 消费幂等：同一 `InteractionEvent` 消费两次 → DB 关系一行 + 计数只 +1。
-  5. 降级：`StreamBridge` 发送失败 → DB 关系 + 计数同步落库、不丢、响应正常。
+  5. 降级：`InteractionEventPublisher` 明确拒绝 / 结果未知时，受理接口返回对应错误；只有 `app.interaction.async.enabled=false` 的同步模式直接走 `InteractionProjectionService.apply`。不得把 MQ 不可用伪造为同步成功。
   6. 顺序性：同一 postId 的 LIKE→UNLIKE 序列消费后终态正确（DB 关系不存在、计数回到基线）。
   7. 游客 GET 快照：未登录返回计数、`liked/favorited=false`。
 - **测试隔离**：沿用 `TestDatabases`（唯一 H2 库名工厂）+ Surefire `reuseForks=false` 每类独立 JVM + `@DirtiesContext` + Testcontainers Redis；RocketMQ 容器测试单独类，避免与 H2 上下文串味。
 
 ### 4.3 叙事产出（切片 DoD 增量，GLOSSARY.md L168）
 
-- **STAR 面试故事** + **≥5 条追问链回答清单**（如：为何顺序消息而非并发？Redis 与 DB 计数漂移如何对账？降级如何保证不丢？幂等如何保证？为何不用事务消息？热帖 Set 内存如何治理？）
+- **STAR 面试故事** + **≥5 条追问链回答清单**（如：为何顺序消息而非并发？Redis 与 DB 计数漂移如何对账？异步关闭时如何保证不丢？幂等如何保证？为何不用事务消息？热帖 Set 内存如何治理？）
 - **方案对比表**（含适用边界）——即本 spec ② 节。
-- **真实数据**：结构性验证证据（写路径无同步 UPDATE、降级路径覆盖、顺序消费串行化）；性能类数据留可选压测（交用户跑），无数据则只做结构性论证。
+- **真实数据**：结构性验证证据（写路径无同步 UPDATE、异步关闭路径覆盖、顺序消费串行化）；性能类数据留可选压测（交用户跑），无数据则只做结构性论证。
 - **七段式复盘** → `docs/learning/11-*.md`。
 
 ---
@@ -182,5 +181,5 @@ InteractionEvent {
 
 - **一致性模型变更**：互动计数从「同步强一致」变为「Redis 实时 + DB 最终一致」，引入短暂滞后窗口（顺序消费通常亚秒级）；`PostInteractionResponse` 契约字段不变、语义变更，前端零改动。
 - **已知限制**：Redis 与 DB 计数可能短暂不一致（对账留 #13）；Redis 挂时降级读 DB（滞后不崩）；镜像拉取受限时用户环境需加速 / 私仓。
-- **收益验证方式（可复现）**：① 写路径不再同步 `UPDATE posts`（DB 写压力削峰）；② 热点行竞争消除（按 postId 顺序消费串行化）；③ MQ 不可用时同步降级保证不丢。
+- **收益验证方式（可复现）**：① 写路径不再同步 `UPDATE posts`（DB 写压力削峰）；② 热点行竞争消除（按 postId 顺序消费串行化）；③ 异步关闭时直接投影，不依赖 MQ 可用性。
 - **对应小哈书章节**：RocketMQ 异步削峰、顺序消息、幂等消费、死信重试；高并发点赞 / 计数（Redis + MQ）。

@@ -8,7 +8,7 @@
 | 登录后发帖 | [0001 Cookie 会话](0001-browser-session-cookie.md) → [0002 Sa-Token 与 Redis](0002-distributed-session-satoken-redis.md) | [安全加固复盘](../learning/15-security-hardening-and-test-honesty.md) |
 | 上传图片并关联帖子 | [0012 媒体存储和上传一致性](0012-media-storage-and-upload-consistency.md) → [0008 MinIO 镜像构建](0008-build-minio-from-source.md) | [媒体上传一致性复盘](../learning/28-media-upload-consistency.md) |
 | 打开列表、关注 Feed 或帖子详情 | [0005 关注 Feed](0005-feed-timeline-zset.md) → [0006 缓存与游标分页](0006-read-path-hardening.md) → [0009 详情读取互动计数](0009-post-interaction-read-boundary.md) | [读路径复盘](../learning/13-read-path-hardening.md) |
-| 点赞到最终落库 | [0004 互动写路径](0004-async-interaction-rocketmq.md) | [互动计数校准](../learning/24-periodic-interaction-count-reconciliation.md) |
+| 点赞到最终落库 | [0004 互动写路径](0004-async-interaction-rocketmq.md) → [0015 窗口聚合](0015-interaction-window-aggregation.md) | [互动计数校准](../learning/24-periodic-interaction-count-reconciliation.md) |
 | 发帖到可搜索 | [0007 全文检索与 CDC](0007-fulltext-search-cdc.md) | [搜索与索引复盘](../learning/14-fulltext-search-cdc.md) |
 | 确认举报并处置内容 | [0013 举报处置写边界](0013-report-moderation-write-boundary.md) | [举报处置复盘](../learning/27-report-moderation-boundary.md) |
 | 接口报错后定位请求 | [0014 应用层错误契约](0014-application-api-error-contract.md) → [0010 请求 ID](0010-request-id-propagation.md) | [API 契约](../api-contract.md)、[监控指标复盘](../learning/07-actuator-micrometer.md)、[限流复盘](../learning/04-sentinel-rate-limiting.md) |

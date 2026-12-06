@@ -11,9 +11,10 @@ import java.util.List;
 /**
  * 独立进程中的消费端：连接父测试启动的 MySQL/Redis/RocketMQ 容器，运行真实消费者。
  *
- * 由 {@code InteractionRocketMQIntegrationTest} 以子进程启动：
- * - crash.stage 指定崩溃边界（BEFORE_COMMIT / AFTER_COMMIT / AFTER_INVALIDATE），
+ * 由 {@code InteractionRocketMQIntegrationTest} / {@code InteractionRocketMQWindowIntegrationTest} 以子进程启动：
+ * - crash.stage 指定崩溃边界（AFTER_INBOX_COMMIT / BEFORE_COMMIT / AFTER_COMMIT / AFTER_INVALIDATE），
  *   空字符串表示正常消费；
+ * - crash.window.mode 为空时走 legacy；设置 window/drain 时启用对应窗口模式；
  * - crash.marker 在崩溃前写入标记文件；
  * - crash.ready 在 Spring 上下文与消费者启动完成后写入就绪文件。
  */
@@ -35,6 +36,12 @@ public final class InteractionCrashHarness {
         arguments.add("--spring.data.redis.timeout=2s");
         arguments.add("--spring.cloud.stream.rocketmq.binder.name-server=" + require("rocketmq.nameserver"));
         arguments.add("--app.interaction.async.enabled=true");
+        String windowMode = System.getProperty("crash.window.mode", "");
+        if (!windowMode.isEmpty()) {
+            arguments.add("--app.interaction.window.mode=" + windowMode);
+            arguments.add("--app.interaction.window.flush-interval-ms=" + System.getProperty("crash.window.flush-ms", "50"));
+            arguments.add("--app.interaction.window.batch-size=" + System.getProperty("crash.window.batch-size", "10"));
+        }
         arguments.add("--spring.cloud.function.definition=");
         // 崩溃场景需要观察「待失效标记尚未被定时任务清理」，恢复由消息重投触发。
         arguments.add("--app.interaction.cache-recovery-delay-ms=3600000");

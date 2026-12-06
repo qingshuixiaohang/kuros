@@ -190,6 +190,14 @@ public interface CommunityPostRepository extends JpaRepository<CommunityPost, St
     @Query("update CommunityPost p set p.likeCount = case when p.likeCount > 0 then p.likeCount - 1 else 0 end, p.interactionCountVersion = p.interactionCountVersion + 1 where p.id = :postId")
     int decrementLikeCount(@Param("postId") String postId);
 
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update CommunityPost p set p.likeCount = case when p.likeCount + :delta > 0 then p.likeCount + :delta else 0 end, p.interactionCountVersion = p.interactionCountVersion + 1 where p.id = :postId")
+    int incrementLikeCountBy(@Param("postId") String postId, @Param("delta") int delta);
+
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("update CommunityPost p set p.favoriteCount = case when p.favoriteCount + :delta > 0 then p.favoriteCount + :delta else 0 end, p.interactionCountVersion = p.interactionCountVersion + 1 where p.id = :postId")
+    int incrementFavoriteCountBy(@Param("postId") String postId, @Param("delta") int delta);
+
     /**
      * 把点赞计数直接设为指定值（审计 M5 / B3：对账修正冗余列）。
      *

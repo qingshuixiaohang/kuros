@@ -26,6 +26,7 @@ public class InteractionProjectionService {
     private final InteractionRedisStore redisStore;
     private final JdbcTemplate jdbc;
     private final InteractionCrashPoint crashPoint;
+    private final InteractionEventInbox inbox;
 
     public InteractionProjectionService(PostLikeRepository likeRepository,
                                         PostFavoriteRepository favoriteRepository,
@@ -33,7 +34,8 @@ public class InteractionProjectionService {
                                         TransactionTemplate transactionTemplate,
                                         InteractionRedisStore redisStore,
                                         JdbcTemplate jdbc,
-                                        InteractionCrashPoint crashPoint) {
+                                        InteractionCrashPoint crashPoint,
+                                        InteractionEventInbox inbox) {
         this.likeRepository = likeRepository;
         this.favoriteRepository = favoriteRepository;
         this.postRepository = postRepository;
@@ -41,22 +43,121 @@ public class InteractionProjectionService {
         this.redisStore = redisStore;
         this.jdbc = jdbc;
         this.crashPoint = crashPoint;
+        this.inbox = inbox;
     }
 
     public void apply(InteractionEvent event) {
-        transactionTemplate.executeWithoutResult(status -> {
-            crashPoint.reached(InteractionCrashPoint.BEFORE_COMMIT, event.eventId());
-            persist(event);
-        });
-        crashPoint.reached(InteractionCrashPoint.AFTER_COMMIT, event.eventId());
-        // 重投也要失效缓存，前一次可能在提交之后、失效之前失败。
-        redisStore.invalidate(event.type().kind(), event.postId(), event.userId());
-        crashPoint.reached(InteractionCrashPoint.AFTER_INVALIDATE, event.eventId());
-        rebuildLikes(event.type().kind(), event.userId());
-        jdbc.update("update interaction_operations set cache_pending = false where operation_id = ?", event.eventId());
-        jdbc.update("update interaction_failures set status = 'RESOLVED', updated_at = ? where operation_id = ? and post_id = ? and user_id = ? and operation_type = ?",
-                LocalDateTime.now(), event.eventId(), event.postId(), event.userId(), event.type().name());
+        applyEvents(event.postId(), java.util.List.of(new InteractionEventInbox.WindowEvent(0, event)), false);
     }
+
+    public void applyWindow(String postId, java.util.List<InteractionEventInbox.WindowEvent> events) {
+        applyEvents(postId, events, true);
+    }
+
+    private void applyEvents(String postId, java.util.List<InteractionEventInbox.WindowEvent> events, boolean markInbox) {
+        if (events.isEmpty()) return;
+        transactionTemplate.execute(status -> {
+            jdbc.queryForObject("select id from posts where id = ? for update", String.class, postId);
+            java.util.List<InteractionEvent> fresh = new java.util.ArrayList<>();
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (var item : events) {
+                InteractionEvent event = item.event();
+                if (!postId.equals(event.postId())) throw new IllegalArgumentException("Window contains a different post");
+                if (!seen.add(event.eventId())) continue;
+                requireCompatible(event);
+                if (!isApplied(event)) fresh.add(event);
+            }
+            var users = fresh.stream().map(InteractionEvent::userId).distinct().toList();
+            java.util.Map<String, Boolean> likes = new java.util.HashMap<>(), favorites = new java.util.HashMap<>();
+            java.util.Map<String, Boolean> initialLikes = new java.util.HashMap<>(), initialFavorites = new java.util.HashMap<>();
+            java.util.Map<String, Long> likeTimes = new java.util.HashMap<>(), favoriteTimes = new java.util.HashMap<>();
+            if (!users.isEmpty()) {
+                jdbc.query("select user_id from post_likes where post_id = ? and user_id in (" + marks(users.size()) + ")",
+                        (org.springframework.jdbc.core.RowCallbackHandler) rs -> likes.put(rs.getString(1), true), concat(postId, users));
+                jdbc.query("select user_id from post_favorites where post_id = ? and user_id in (" + marks(users.size()) + ")",
+                        (org.springframework.jdbc.core.RowCallbackHandler) rs -> favorites.put(rs.getString(1), true), concat(postId, users));
+            }
+            initialLikes.putAll(likes);
+            initialFavorites.putAll(favorites);
+            for (InteractionEvent event : fresh) {
+                crashPoint.reached(InteractionCrashPoint.BEFORE_COMMIT, event.eventId());
+                jdbc.update("insert into interaction_operations (operation_id, post_id, user_id, operation_type, applied_at) values (?, ?, ?, ?, ?)",
+                        event.eventId(), postId, event.userId(), event.type().name(), LocalDateTime.now());
+                boolean active = event.type() == com.kuros.kurosbackend.interaction.event.InteractionType.LIKE
+                        || event.type() == com.kuros.kurosbackend.interaction.event.InteractionType.FAVORITE;
+                var state = event.type().kind() == com.kuros.kurosbackend.interaction.event.InteractionKind.LIKE ? likes : favorites;
+                state.put(event.userId(), active);
+                if (active) {
+                    var times = state == likes ? likeTimes : favoriteTimes;
+                    times.put(event.userId(), event.occurredAt());
+                }
+            }
+            persistRelations(postId, fresh, likes, favorites, initialLikes, initialFavorites, likeTimes, favoriteTimes);
+            int likeDelta = delta(fresh, com.kuros.kurosbackend.interaction.event.InteractionKind.LIKE, likes, initialLikes);
+            int favoriteDelta = delta(fresh, com.kuros.kurosbackend.interaction.event.InteractionKind.FAVORITE, favorites, initialFavorites);
+            if (likeDelta != 0) postRepository.incrementLikeCountBy(postId, likeDelta);
+            if (favoriteDelta != 0) postRepository.incrementFavoriteCountBy(postId, favoriteDelta);
+            if (markInbox) inbox.markApplied(events.stream().map(InteractionEventInbox.WindowEvent::inboxId).toList());
+            return fresh;
+        });
+        for (var item : events) crashPoint.reached(InteractionCrashPoint.AFTER_COMMIT, item.event().eventId());
+        var cacheGroups = new java.util.LinkedHashMap<String, java.util.List<InteractionEvent>>();
+        for (InteractionEvent event : events.stream().map(InteractionEventInbox.WindowEvent::event).toList())
+            cacheGroups.computeIfAbsent(event.type().kind().name() + ":" + event.userId(), ignored -> new java.util.ArrayList<>()).add(event);
+        for (var group : cacheGroups.values()) {
+            InteractionEvent representative = group.getFirst();
+            var kind = representative.type().kind();
+            try {
+                redisStore.invalidate(kind, postId, representative.userId());
+                for (InteractionEvent event : group)
+                    crashPoint.reached(InteractionCrashPoint.AFTER_INVALIDATE, event.eventId());
+                rebuildLikes(kind, representative.userId());
+                for (InteractionEvent event : group) {
+                    jdbc.update("update interaction_operations set cache_pending = false where operation_id = ?", event.eventId());
+                    jdbc.update("update interaction_failures set status = 'RESOLVED', updated_at = ? where operation_id = ? and post_id = ? and user_id = ? and operation_type = ?",
+                            LocalDateTime.now(), event.eventId(), postId, event.userId(), event.type().name());
+                }
+            } catch (RuntimeException cacheFailure) {
+                if (!markInbox) throw cacheFailure;
+                org.slf4j.LoggerFactory.getLogger(InteractionProjectionService.class)
+                        .warn("互动窗口已提交但缓存失效失败，等待 recoverPending：postId={} userId={}", postId, representative.userId(), cacheFailure);
+            }
+        }
+    }
+
+    private void persistRelations(String postId, java.util.List<InteractionEvent> events, java.util.Map<String, Boolean> likes,
+                                  java.util.Map<String, Boolean> favorites, java.util.Map<String, Boolean> initialLikes,
+                                  java.util.Map<String, Boolean> initialFavorites, java.util.Map<String, Long> likeTimes,
+                                  java.util.Map<String, Long> favoriteTimes) {
+        java.util.Set<String> affectedLikes = new java.util.HashSet<>(), affectedFavorites = new java.util.HashSet<>();
+        for (InteractionEvent event : events) {
+            if (event.type().kind() == com.kuros.kurosbackend.interaction.event.InteractionKind.LIKE) affectedLikes.add(event.userId());
+            else affectedFavorites.add(event.userId());
+        }
+        for (String user : affectedLikes) {
+            boolean before = Boolean.TRUE.equals(initialLikes.get(user)), after = Boolean.TRUE.equals(likes.get(user));
+            if (!before && after) jdbc.update("insert into post_likes (user_id, post_id, created_at) values (?, ?, ?)", user, postId, LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(likeTimes.getOrDefault(user, System.currentTimeMillis())), java.time.ZoneId.systemDefault()));
+            else if (before && !after) jdbc.update("delete from post_likes where post_id = ? and user_id = ?", postId, user);
+        }
+        for (String user : affectedFavorites) {
+            boolean before = Boolean.TRUE.equals(initialFavorites.get(user)), after = Boolean.TRUE.equals(favorites.get(user));
+            if (!before && after) jdbc.update("insert into post_favorites (user_id, post_id, created_at) values (?, ?, ?)", user, postId, LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(favoriteTimes.getOrDefault(user, System.currentTimeMillis())), java.time.ZoneId.systemDefault()));
+            else if (before && !after) jdbc.update("delete from post_favorites where post_id = ? and user_id = ?", postId, user);
+        }
+    }
+
+    private static int delta(java.util.List<InteractionEvent> events, com.kuros.kurosbackend.interaction.event.InteractionKind kind, java.util.Map<String, Boolean> finalStates, java.util.Map<String, Boolean> initialStates) {
+        java.util.Set<String> users = events.stream().filter(e -> e.type().kind() == kind).map(InteractionEvent::userId).collect(java.util.stream.Collectors.toSet());
+        int delta = 0;
+        for (String user : users) {
+            boolean initial = Boolean.TRUE.equals(initialStates.get(user));
+            if (initial != Boolean.TRUE.equals(finalStates.get(user))) delta += Boolean.TRUE.equals(finalStates.get(user)) ? 1 : -1;
+        }
+        return delta;
+    }
+
+    private static String marks(int count) { return String.join(",", java.util.Collections.nCopies(count, "?")); }
+    private static Object[] concat(String postId, java.util.List<String> users) { Object[] args = new Object[users.size() + 1]; args[0] = postId; for (int i = 0; i < users.size(); i++) args[i + 1] = users.get(i); return args; }
 
     public boolean isFailurePaused(String operationId) {
         return !jdbc.query("select operation_id from interaction_failures where operation_id = ? and status = 'PAUSED'",
@@ -102,6 +203,14 @@ public class InteractionProjectionService {
         }
     }
 
+    public void pauseEvent(InteractionEvent event, long inboxId, String errorType) {
+        transactionTemplate.execute(status -> {
+            recordFailure(event, errorType);
+            inbox.markPaused(inboxId);
+            return null;
+        });
+    }
+
     public void resumeFailure(String operationId) {
         var events = jdbc.query("select post_id, user_id, operation_type, occurred_at from interaction_failures where operation_id = ? and status = 'PAUSED'",
                 (rs, row) -> new InteractionEvent(operationId, rs.getString(1), rs.getString(2),
@@ -109,7 +218,14 @@ public class InteractionProjectionService {
         if (events.isEmpty()) {
             throw new com.kuros.kurosbackend.shared.exception.ResourceNotFoundException("INTERACTION_FAILURE_NOT_FOUND", "待恢复任务不存在");
         }
-        apply(events.getFirst());
+        InteractionEvent event = events.getFirst();
+        InteractionEventInbox.WindowEvent inboxEvent = inbox.findByOperationId(operationId);
+        if (inboxEvent == null) { apply(event); return; }
+        for (var pending : inbox.pendingForPostIncludingBackoff(event.postId())) {
+            if (pending.inboxId() >= inboxEvent.inboxId()) break;
+            applyWindow(event.postId(), java.util.List.of(pending));
+        }
+        applyWindow(event.postId(), java.util.List.of(inboxEvent));
     }
 
     @org.springframework.scheduling.annotation.Scheduled(fixedDelayString = "${app.interaction.cache-recovery-delay-ms:30000}")
@@ -148,51 +264,4 @@ public class InteractionProjectionService {
                 favoriteRepository.existsById(new PostFavoriteId(userId, postId))));
     }
 
-    private void persist(InteractionEvent event) {
-        String postId = event.postId();
-        String userId = event.userId();
-        jdbc.queryForObject("select id from posts where id = ? for update", String.class, postId);
-        var previous = jdbc.query("select post_id, user_id, operation_type from interaction_operations where operation_id = ?",
-                (rs, row) -> new String[]{rs.getString(1), rs.getString(2), rs.getString(3)}, event.eventId());
-        if (!previous.isEmpty()) {
-            String[] operation = previous.getFirst();
-            if (!postId.equals(operation[0]) || !userId.equals(operation[1]) || !event.type().name().equals(operation[2])) {
-                throw new IllegalArgumentException("Operation ID is bound to a different interaction");
-            }
-            return;
-        }
-        jdbc.update("insert into interaction_operations (operation_id, post_id, user_id, operation_type, applied_at) values (?, ?, ?, ?, ?)",
-                event.eventId(), postId, userId, event.type().name(), LocalDateTime.now());
-        LocalDateTime now = LocalDateTime.now();
-        switch (event.type()) {
-            case LIKE -> {
-                PostLikeId id = new PostLikeId(userId, postId);
-                if (!likeRepository.existsById(id)) {
-                    likeRepository.save(new PostLike(userId, postId, now));
-                    postRepository.incrementLikeCount(postId);
-                }
-            }
-            case UNLIKE -> {
-                PostLikeId id = new PostLikeId(userId, postId);
-                if (likeRepository.existsById(id)) {
-                    likeRepository.deleteById(id);
-                    postRepository.decrementLikeCount(postId);
-                }
-            }
-            case FAVORITE -> {
-                PostFavoriteId id = new PostFavoriteId(userId, postId);
-                if (!favoriteRepository.existsById(id)) {
-                    favoriteRepository.save(new PostFavorite(userId, postId, now));
-                    postRepository.incrementFavoriteCount(postId);
-                }
-            }
-            case UNFAVORITE -> {
-                PostFavoriteId id = new PostFavoriteId(userId, postId);
-                if (favoriteRepository.existsById(id)) {
-                    favoriteRepository.deleteById(id);
-                    postRepository.decrementFavoriteCount(postId);
-                }
-            }
-        }
-    }
 }
