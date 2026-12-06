@@ -2,18 +2,13 @@ name: PR Check
 
 # 轻量门禁：前端静态检查 + 后端测试，不拉起 compose 全栈。
 # 背景：ci.yml 自 2026-10-03 起改为仅手动触发（12 容器全栈太贵），
-# 导致 PR 没有机器兜底。本工作流给前后端 PR 提供确定性检查；
+# 导致 PR 没有机器兜底。本工作流给所有 PR 提供确定性检查；
 # 大节点的全量体检仍走 ci.yml 手动触发。
-# 注意：路径过滤意味着 docs-only PR 不会触发本 workflow；若后续把 job 设为
-# branch protection 的 required checks，需要同时保证 workflow 对所有 PR 触发
-#（或增加始终运行的 gate job），否则 docs-only PR 会因缺少 check 无法合并。
+# 不对 PR 做 paths 过滤：branch protection 的 required checks 必须每次都能出现，
+# 否则 docs-only PR 会因为没有 check 而永久无法合并。
 
 on:
   pull_request:
-    paths:
-      - 'front/**'
-      - 'kuros-backend/**'
-      - '.github/workflows/pr-check.yml'
 
 permissions:
   contents: read
