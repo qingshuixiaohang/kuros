@@ -49,7 +49,9 @@ jobs:
   backend:
     name: Backend tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 65 个测试类且 reuseForks=false（每类独立 JVM），本机实测纯测试时间约 20.5 分钟；
+    # GitHub 2 核 runner 还要拉依赖/容器镜像，20 分钟会截断，留足 45 分钟。
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: kuros-backend
