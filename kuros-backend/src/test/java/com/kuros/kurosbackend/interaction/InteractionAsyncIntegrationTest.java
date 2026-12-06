@@ -10,6 +10,7 @@ import com.kuros.kurosbackend.interaction.event.InteractionType;
 import com.kuros.kurosbackend.interaction.repository.PostFavoriteRepository;
 import com.kuros.kurosbackend.interaction.repository.PostLikeRepository;
 import com.kuros.kurosbackend.interaction.service.InteractionProjectionService;
+import com.kuros.kurosbackend.interaction.service.InteractionEventInbox;
 import com.kuros.kurosbackend.interaction.service.PostInteractionService;
 import com.kuros.kurosbackend.post.domain.CommunityPost;
 import com.kuros.kurosbackend.post.repository.CommunityPostRepository;
@@ -76,6 +77,10 @@ class InteractionAsyncIntegrationTest {
     private PostInteractionService interactionService;
     @Autowired
     private InteractionProjectionService projectionService;
+    @Autowired
+    private InteractionEventInbox inbox;
+    @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
     @Autowired
     private PostLikeRepository likeRepository;
     @Autowired
@@ -174,6 +179,50 @@ class InteractionAsyncIntegrationTest {
 
         assertThat(likeRepository.existsById(new PostLikeId(userId, POST_ID))).isFalse();
         assertThat(likeCountInDb()).isEqualTo(before);
+    }
+
+    @Test
+    void inbox重复操作编号忽略不同时间戳且按业务身份校验() {
+        String userId = UUID.randomUUID().toString();
+        String operationId = UUID.randomUUID().toString();
+        inbox.append(new InteractionEvent(operationId, POST_ID, userId, InteractionType.LIKE, 10));
+        inbox.append(new InteractionEvent(operationId, POST_ID, userId, InteractionType.LIKE, 20));
+        assertThat(jdbc.queryForObject("select count(*) from interaction_event_inbox where operation_id = ?", Integer.class, operationId)).isEqualTo(1);
+        assertThatThrownBy(() -> inbox.append(new InteractionEvent(operationId, POST_ID, UUID.randomUUID().toString(), InteractionType.LIKE, 30)))
+                .isInstanceOf(com.kuros.kurosbackend.shared.exception.AuthRequestException.class);
+    }
+
+    @Test
+    void applyWindow折叠净变化并只更新最终关系() {
+        String user = UUID.randomUUID().toString();
+        long before = likeCountInDb();
+        var like = InteractionEvent.of(POST_ID, user, InteractionType.LIKE);
+        var unlike = InteractionEvent.of(POST_ID, user, InteractionType.UNLIKE);
+        inbox.append(like);
+        inbox.append(unlike);
+        var rows = jdbc.query("select id, operation_id, post_id, user_id, operation_type, occurred_at from interaction_event_inbox where operation_id in (?, ?) order by id",
+                (rs, n) -> new InteractionEventInbox.WindowEvent(rs.getLong(1), new InteractionEvent(rs.getString(2), rs.getString(3), rs.getString(4), InteractionType.valueOf(rs.getString(5)), rs.getLong(6))), like.eventId(), unlike.eventId());
+        projectionService.applyWindow(POST_ID, rows);
+        assertThat(likeRepository.existsById(new PostLikeId(user, POST_ID))).isFalse();
+        assertThat(likeCountInDb()).isEqualTo(before);
+        assertThat(projectionService.findOperation(like.eventId(), user).status()).isEqualTo("APPLIED");
+    }
+
+    @Test
+    void applyWindow混合kind各自计数且重放不重复应用() {
+        String user = UUID.randomUUID().toString();
+        long likesBefore = likeCountInDb(), favoritesBefore = favoriteCountInDb();
+        var like = InteractionEvent.of(POST_ID, user, InteractionType.LIKE);
+        var favorite = InteractionEvent.of(POST_ID, user, InteractionType.FAVORITE);
+        inbox.append(like);
+        inbox.append(favorite);
+        var rows = jdbc.query("select id, operation_id, post_id, user_id, operation_type, occurred_at from interaction_event_inbox where operation_id in (?, ?) order by id",
+                (rs, n) -> new InteractionEventInbox.WindowEvent(rs.getLong(1), new InteractionEvent(rs.getString(2), rs.getString(3), rs.getString(4), InteractionType.valueOf(rs.getString(5)), rs.getLong(6))), like.eventId(), favorite.eventId());
+        projectionService.applyWindow(POST_ID, rows);
+        projectionService.applyWindow(POST_ID, rows);
+        assertThat(likeCountInDb()).isEqualTo(likesBefore + 1);
+        assertThat(favoriteCountInDb()).isEqualTo(favoritesBefore + 1);
+        assertThat(jdbc.queryForObject("select count(*) from interaction_operations where operation_id in (?, ?)", Integer.class, like.eventId(), favorite.eventId())).isEqualTo(2);
     }
 
     @Test

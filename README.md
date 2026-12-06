@@ -57,6 +57,35 @@ Compose 会在 Broker 注册后初始化 `post-interaction-topic`（4 个读队�
 已有路由不兼容时初始化失败，不会修改现有 Topic。使用外部 RocketMQ 时，部署流程须在后端
 启动前预建同名 Topic，配置 4 个读队列和 4 个写队列。
 
+互动窗口聚合默认关闭（`legacy` 逐消息路径）。需要启用时设置以下环境变量并重启后端：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---:|---|
+| `APP_INTERACTION_WINDOW_MODE` | `legacy` | `legacy`、`window` 或 `drain`；`drain` 仍保留 inbox 持久化并立即刷新 |
+| `APP_INTERACTION_WINDOW_FLUSH_INTERVAL_MS` | `200` | 墙钟聚合调度间隔（毫秒） |
+| `APP_INTERACTION_WINDOW_BATCH_SIZE` | `500` | 聚合器单次读取的 due 行上限 |
+| `APP_INTERACTION_WINDOW_LOCK_TTL_SECONDS` | `30` | Redis 单飞锁 TTL（秒） |
+| `APP_INTERACTION_WINDOW_MAX_ATTEMPTS` | `3` | 单事件失败进入 `PAUSED` 前的最大尝试次数 |
+| `APP_INTERACTION_WINDOW_RETENTION_DAYS` | `7` | `APPLIED` inbox 行保留天数；`PENDING`/`PAUSED` 永不自动删除 |
+
+窗口模式要求 `APP_INTERACTION_ASYNC_ENABLED=true`；异步关闭时配置非 `legacy` 模式会启动失败。
+迁移 `V21__interaction_event_inbox.sql` 必须先于新版后端部署；首次开启前建议先在单个实例观察 PENDING 数量、
+最老 PENDING 年龄、PAUSED 数量和 flush 耗时，再逐步扩大实例范围。
+
+**回退 runbook（禁止 `window` 与 `legacy` 混跑）**
+
+1. 所有实例切到 `mode=drain` 并滚动重启；新事件仍先写 inbox，再尽力即时应用。
+2. 等待 `PENDING` 归零，并确认没有 `PAUSED` 未处理：
+
+   ```sql
+   select count(*) from interaction_event_inbox where status = 'PENDING';
+   select count(*) from interaction_event_inbox where status = 'PAUSED';
+   ```
+
+   `PENDING` 必须为 `0`；`PAUSED` 先通过管理端恢复或人工处置。
+3. 只有上述检查通过后，才把所有实例切到 `mode=legacy` 并重启。inbox 行在切回后不再参与应用，但 `PENDING`/`PAUSED` 不得直接删除。
+4. `APPLIED` 行按 `APP_INTERACTION_WINDOW_RETENTION_DAYS` 每日清理；删除 `interaction_event_inbox` 表前至少保留一个发布周期并再次确认无未终端状态行。
+
 ### 全栈打包模式（演示/冒烟/出门前体检）：连应用容器一起起
 
 ```powershell

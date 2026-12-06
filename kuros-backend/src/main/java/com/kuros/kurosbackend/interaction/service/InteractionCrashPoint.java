@@ -5,12 +5,13 @@ import org.springframework.stereotype.Component;
 /**
  * 消费投影的可控中断点。
  *
- * 生产环境为空实现；集成测试在独立进程中提供实现，在三个提交/确认边界强制终止进程，
- * 验证「提交前崩溃回滚重投、提交后失效前崩溃保留待恢复标记、失效后确认前崩溃幂等重投」。
+ * 生产环境为空实现；集成测试在独立进程中提供实现，在提交/确认边界强制终止进程，
+ * 验证 inbox 提交后未确认、提交前回滚、提交后失效前保留待恢复标记、失效后确认前幂等重投。
  */
 public interface InteractionCrashPoint {
     String BEFORE_COMMIT = "BEFORE_COMMIT";
     String AFTER_COMMIT = "AFTER_COMMIT";
+    String AFTER_INBOX_COMMIT = "AFTER_INBOX_COMMIT";
     String AFTER_INVALIDATE = "AFTER_INVALIDATE";
 
     /**
