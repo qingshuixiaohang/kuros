@@ -1,15 +1,14 @@
-name: PR Check (frontend)
+name: PR Check
 
-# 轻量门禁：只跑前端静态检查、单测与构建，不拉起 compose 全栈。
+# 轻量门禁：前端静态检查 + 后端测试，不拉起 compose 全栈。
 # 背景：ci.yml 自 2026-10-03 起改为仅手动触发（12 容器全栈太贵），
-# 导致 PR 没有机器兜底。本工作流给每个前端 PR 提供 3~5 分钟的确定性检查，
-# 供无人值守 agent 与人工提交共用。大节点的全量体检仍走 ci.yml 手动触发。
+# 导致 PR 没有机器兜底。本工作流给所有 PR 提供确定性检查；
+# 大节点的全量体检仍走 ci.yml 手动触发。
+# 不对 PR 做 paths 过滤：branch protection 的 required checks 必须每次都能出现，
+# 否则 docs-only PR 会因为没有 check 而永久无法合并。
 
 on:
   pull_request:
-    paths:
-      - 'front/**'
-      - '.github/workflows/pr-check.yml'
 
 permissions:
   contents: read
@@ -46,3 +45,28 @@ jobs:
         run: npm run test
       - name: Build
         run: npm run build
+
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    # 轻量 PR 门禁只做全量编译 + 无 Docker 单元测试（约 1~2 分钟）；
+    # Testcontainers/SpringBoot 集成套件（约 14~20 分钟，且 main 上仍有历史失败项）留在手动 ci.yml。
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: kuros-backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Compile main and test sources
+        run: chmod +x mvnw && ./mvnw test-compile
+      - name: Run fast unit tests
+        run: >
+          ./mvnw test
+          -Dtest='!*IntegrationTest,!*ComponentTest,!*MeasurementTest,!KurosBackendApplicationTests,!RocketMqInteractionEventPublisherTest,!PostCdcFailureRecoveryTest,!PostCdcFailureServiceTest,!InternalTokenRequestInterceptorTest,!ElasticsearchIkSpikeTest,!MinIOStorageStrategyTest,!PostExcerptSummarizeTest'
