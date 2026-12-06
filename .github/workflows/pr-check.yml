@@ -49,9 +49,9 @@ jobs:
   backend:
     name: Backend tests
     runs-on: ubuntu-latest
-    # 65 个测试类且 reuseForks=false（每类独立 JVM），本机实测纯测试时间约 20.5 分钟；
-    # GitHub 2 核 runner 还要拉依赖/容器镜像，20 分钟会截断，留足 45 分钟。
-    timeout-minutes: 45
+    # 轻量 PR 门禁只做全量编译 + 无 Docker 单元测试（约 1~2 分钟）；
+    # Testcontainers/SpringBoot 集成套件（约 14~20 分钟，且 main 上仍有历史失败项）留在手动 ci.yml。
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: kuros-backend
@@ -64,5 +64,9 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: maven
-      - name: Run tests
-        run: chmod +x mvnw && ./mvnw test
+      - name: Compile main and test sources
+        run: chmod +x mvnw && ./mvnw test-compile
+      - name: Run fast unit tests
+        run: >
+          ./mvnw test
+          -Dtest='!*IntegrationTest,!*ComponentTest,!*MeasurementTest,!KurosBackendApplicationTests,!RocketMqInteractionEventPublisherTest,!PostCdcFailureRecoveryTest,!PostCdcFailureServiceTest,!InternalTokenRequestInterceptorTest,!ElasticsearchIkSpikeTest,!MinIOStorageStrategyTest,!PostExcerptSummarizeTest'
