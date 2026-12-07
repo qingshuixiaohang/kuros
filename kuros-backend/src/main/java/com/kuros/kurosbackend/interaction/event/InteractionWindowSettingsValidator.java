@@ -6,8 +6,7 @@ import org.springframework.stereotype.Component;
 
 @Component
 public class InteractionWindowSettingsValidator {
-    public InteractionWindowSettingsValidator(@Value("${app.interaction.async.enabled:false}") boolean async,
-            @Value("${app.interaction.window.mode:legacy}") String mode) {
+    public InteractionWindowSettingsValidator(boolean async, String mode) {
         this(async, mode, 16, 4, 500);
     }
 

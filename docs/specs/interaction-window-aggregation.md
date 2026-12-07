@@ -60,20 +60,20 @@ The mode is selected by `app.interaction.window.mode` (`APP_INTERACTION_WINDOW_M
 | `app.interaction.window.mode` | `legacy` | `legacy`, `window`, or `drain` |
 | `app.interaction.window.flush-interval-ms` | `200` | fixed delay between aggregator runs |
 | `app.interaction.window.batch-size` | `500` | maximum due inbox rows read per query |
-| `app.interaction.window.lock-ttl-seconds` | `30` | Redis single-flight lock TTL |
+| `app.interaction.window.lock-ttl-seconds` | `30` | Redis shard-level lock TTL, renewed while that shard is processed |
 | `app.interaction.window.max-attempts` | `3` | failures before an event is marked `PAUSED` |
 | `app.interaction.window.retention-days` | `7` | days to keep `APPLIED` inbox rows; `PENDING`/`PAUSED` are never deleted |
 | `app.interaction.window.shard-count` | `16` | stable `post_id` shard count; all concurrently running instances must match |
 | `app.interaction.window.worker-threads` | `4` | fixed worker count for shard aggregation; separate from the scheduler pool |
 | `app.interaction.window.cleanup-batch-size` | `500` | maximum rows selected per retention-delete batch |
 
-`InteractionWindowSettingsValidator` fails application startup when async interaction is disabled but a non-`legacy` mode is configured. `InteractionWindowMode.parse` is the single parser for all mode values. `InteractionInboxCleanup` deletes only `APPLIED` rows older than the retention cutoff on a daily schedule.
+`InteractionWindowSettingsValidator` fails application startup when async interaction is disabled but a non-`legacy` mode is configured, or when `shard-count`, `worker-threads`, or `cleanup-batch-size` is less than 1. `InteractionWindowMode.parse` is the single parser for all mode values. `InteractionInboxCleanup` deletes only `APPLIED` rows older than the retention cutoff on a daily schedule.
 
 ### Consumer and inbox
 
 `InteractionStreamConfig` uses `DefaultMQPushConsumer` and `MessageListenerOrderly`; it does not use a Spring Cloud Stream function binding. In window/drain modes it appends to `interaction_event_inbox` and does not call `projection.isPostBlocked` per message. An append failure returns `SUSPEND_CURRENT_QUEUE_A_MOMENT`; a duplicate operation id is absorbed by the unique constraint. `AFTER_INBOX_COMMIT` is an `InteractionCrashPoint` seam used by the crash harness after the inbox insert.
 
-`drain` calls `aggregator.flushPost(postId)` after append as a best-effort immediate apply. Because the inbox insert has already committed, the consumer acknowledges the message even if this flush fails; the scheduled aggregator retries the row. The scheduled aggregator still runs for `window`; both paths share the Redis lock.
+`drain` calls `aggregator.flushPost(postId)` after append as a best-effort immediate apply. It acquires the same shard-level Redis lock used by the scheduled worker for that post's shard. Because the inbox insert has already committed, the consumer acknowledges the message even if this flush fails; the scheduled aggregator retries the row. The scheduled aggregator still runs for `window`; both paths share the shard lock.
 
 ### Projection
 
@@ -111,7 +111,7 @@ Micrometer metrics registered by the aggregator:
 - `interaction.window.events.applied`
 - `interaction.window.groups.failed`
 
-Each flush logs snapshot max id, group count, event count, largest group, failure count and duration.
+Each completed shard logs its shard id, snapshot max id, applied group and event counts, largest group, failure count and duration. A shard skipped because another instance owns its lock is logged at debug level; task submission rejection during executor shutdown is logged as a warning, and already submitted tasks are awaited.
 
 ## Testing Decisions
 

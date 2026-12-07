@@ -14,6 +14,8 @@ import java.util.stream.Collectors;
 
 @Service
 public class InteractionEventInbox {
+    private static final String EXECUTABLE_PENDING_FILTER = "i.status = 'PENDING' and i.next_attempt_at <= ? and i.id <= ? and not exists (select 1 from interaction_failures f where f.post_id = i.post_id and f.status = 'PAUSED') and not exists (select 1 from interaction_event_inbox earlier where earlier.post_id = i.post_id and earlier.status = 'PENDING' and earlier.id < i.id and (earlier.next_attempt_at > ? or earlier.shard_id <> i.shard_id))";
+
     private final JdbcTemplate jdbc;
     private final int shardCount;
     private final int cleanupBatchSize;
@@ -60,19 +62,13 @@ public class InteractionEventInbox {
 
     public List<Integer> findActiveShards(long maxId) {
         Timestamp now = Timestamp.valueOf(LocalDateTime.now());
-        return jdbc.query("select distinct i.shard_id from interaction_event_inbox i where i.status = 'PENDING' and i.next_attempt_at <= ? and i.id <= ? and not exists (select 1 from interaction_failures f where f.post_id = i.post_id and f.status = 'PAUSED') and not exists (select 1 from interaction_event_inbox earlier where earlier.post_id = i.post_id and earlier.status = 'PENDING' and earlier.id < i.id and earlier.next_attempt_at > ?) order by i.shard_id",
+        return jdbc.query("select distinct i.shard_id from interaction_event_inbox i where " + EXECUTABLE_PENDING_FILTER + " order by i.shard_id",
                 (rs, n) -> rs.getInt(1), now, maxId, now);
-    }
-
-    public List<WindowEvent> findPendingDueAfterId(long maxId, int limit) {
-        Timestamp now = Timestamp.valueOf(LocalDateTime.now());
-        return jdbc.query("select i.id, i.operation_id, i.post_id, i.user_id, i.operation_type, i.occurred_at from interaction_event_inbox i where i.status = 'PENDING' and i.next_attempt_at <= ? and i.id <= ? and not exists (select 1 from interaction_failures f where f.post_id = i.post_id and f.status = 'PAUSED') and not exists (select 1 from interaction_event_inbox earlier where earlier.post_id = i.post_id and earlier.status = 'PENDING' and earlier.id < i.id and earlier.next_attempt_at > ?) order by i.id limit ?",
-                (rs, n) -> windowEvent(rs), now, maxId, now, limit);
     }
 
     public List<WindowEvent> findPendingDueForShard(int shardId, long maxId, int limit) {
         Timestamp now = Timestamp.valueOf(LocalDateTime.now());
-        return jdbc.query("select i.id, i.operation_id, i.post_id, i.user_id, i.operation_type, i.occurred_at from interaction_event_inbox i where i.shard_id = ? and i.status = 'PENDING' and i.next_attempt_at <= ? and i.id <= ? and not exists (select 1 from interaction_failures f where f.post_id = i.post_id and f.status = 'PAUSED') and not exists (select 1 from interaction_event_inbox earlier where earlier.post_id = i.post_id and earlier.status = 'PENDING' and earlier.id < i.id and earlier.next_attempt_at > ?) order by i.id limit ?",
+        return jdbc.query("select i.id, i.operation_id, i.post_id, i.user_id, i.operation_type, i.occurred_at from interaction_event_inbox i where i.shard_id = ? and " + EXECUTABLE_PENDING_FILTER + " order by i.id limit ?",
                 (rs, n) -> windowEvent(rs), shardId, now, maxId, now, limit);
     }
 

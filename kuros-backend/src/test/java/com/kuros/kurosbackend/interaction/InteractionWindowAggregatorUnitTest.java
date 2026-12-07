@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -110,6 +111,21 @@ class InteractionWindowAggregatorUnitTest {
         verify(projection).applyWindow("healthy-post", java.util.List.of(healthy));
     }
 
+    @Test
+    void 线程池关闭后的拒绝不会卡住调度线程() {
+        var inbox = mock(InteractionEventInbox.class);
+        var lock = mock(DistributedLock.class);
+        var executor = com.kuros.kurosbackend.interaction.event.InteractionStreamConfig.interactionWindowExecutor(1, 2);
+        executor.shutdown();
+        when(inbox.snapshotMaxId()).thenReturn(1L);
+        when(inbox.findActiveShards(1L)).thenReturn(java.util.List.of(1));
+        var aggregator = new InteractionWindowAggregator(inbox, mock(InteractionProjectionService.class), lock, executor,
+                10, 30, 3, "window", new SimpleMeterRegistry());
+
+        assertThatCode(aggregator::flush).doesNotThrowAnyException();
+        verifyNoInteractions(lock);
+    }
+
     private InteractionEventInbox.WindowEvent item(long id, String op, String post) {
         return new InteractionEventInbox.WindowEvent(id, new com.kuros.kurosbackend.interaction.event.InteractionEvent(
                 op, post, "user-" + op, com.kuros.kurosbackend.interaction.event.InteractionType.LIKE, id));
@@ -120,15 +136,15 @@ class InteractionWindowAggregatorUnitTest {
         var inbox = mock(InteractionEventInbox.class);
         var lock = mock(DistributedLock.class);
         var meters = new SimpleMeterRegistry();
-        when(inbox.snapshotMaxId()).thenReturn(0L);
-        when(inbox.findPendingDueAfterId(anyLong(), anyInt())).thenReturn(java.util.List.of());
+        when(inbox.shardOf("post")).thenReturn(7);
         doAnswer(invocation -> invocation.<java.util.function.Function<java.util.function.BooleanSupplier, Boolean>>getArgument(2).apply(() -> true))
                 .when(lock).withLockWhileOwned(anyString(), anyInt(), any());
         var aggregator = new InteractionWindowAggregator(inbox, mock(InteractionProjectionService.class), lock, 10, 30, 3, "drain", meters);
         when(inbox.pendingCountForPost("post")).thenReturn(1L, 0L);
         assertThat(aggregator.flushPost("post")).isFalse();
         assertThat(aggregator.flushPost("post")).isTrue();
-        verify(lock, times(2)).withLockWhileOwned(eq("lock:interaction-window-aggregator:shard:0"), eq(30), any());
+        verify(lock, times(2)).withLockWhileOwned(eq("lock:interaction-window-aggregator:shard:7"), eq(30), any());
+        verifyNoMoreInteractions(lock);
         assertThat(meters.find("interaction.window.pending.count").gauge()).isNotNull();
         assertThat(meters.find("interaction.window.oldest.pending.age.ms").gauge()).isNotNull();
         assertThat(meters.find("interaction.window.paused.count").gauge()).isNotNull();

@@ -53,7 +53,7 @@ V22 为 `interaction_event_inbox` 增加 `shard_id` 和 `(shard_id, status, next
 
 - 正式规格：[interaction-window-aggregation](../specs/interaction-window-aggregation.md)
 - 设计对比：任务工作区的 `DESIGN-COMPARISON.md`（设计过程文档，不随实现提交）
-- 迁移与实现：`V21__interaction_event_inbox.sql`、`InteractionEventInbox`、`InteractionWindowAggregator`、`InteractionProjectionService.applyWindow`
+- 迁移与实现：`V21__interaction_event_inbox.sql`、`V22__interaction_event_inbox_shard.sql`、`InteractionEventInbox`、`InteractionWindowAggregator`、`InteractionProjectionService.applyWindow`
 - 单元/H2：`InteractionEventInboxUnitTest`、`InteractionWindowAggregatorUnitTest`、`InteractionWindowProjectionUnitTest`
 - 异步集成：`InteractionAsyncIntegrationTest` 的窗口用例
 - 真实 broker/崩溃/对照测量：`InteractionRocketMQIntegrationTest`、`InteractionRocketMQWindowIntegrationTest`、`InteractionWindowBaselineMeasurementTest`（均需 Docker；当前环境未执行）

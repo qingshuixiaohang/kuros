@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -79,7 +80,12 @@ public class InteractionWindowAggregator {
             if (activeShards.isEmpty()) return;
             List<CompletableFuture<Void>> futures = new ArrayList<>(activeShards.size());
             for (int shardId : activeShards) {
-                futures.add(CompletableFuture.runAsync(() -> flushShardSafely(shardId, maxId), workerExecutor));
+                try {
+                    futures.add(CompletableFuture.runAsync(() -> flushShardSafely(shardId, maxId), workerExecutor));
+                } catch (RejectedExecutionException rejected) {
+                    log.warn("互动窗口分片任务提交被拒绝，停止提交后续分片：shardId={} submittedShards={}", shardId, futures.size(), rejected);
+                    break;
+                }
             }
             CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
         } finally {
@@ -97,10 +103,14 @@ public class InteractionWindowAggregator {
 
     private void flushShard(int shardId, long maxId) {
         long started = System.nanoTime();
-        Boolean completed = lock.withLockWhileOwned(LOCK_PREFIX + shardId, lockTtlSeconds,
+        ShardFlushSummary summary = lock.withLockWhileOwned(LOCK_PREFIX + shardId, lockTtlSeconds,
                 owned -> processWhileOwned(owned, () -> inbox.findPendingDueForShard(shardId, maxId, batchSize), maxId, shardId));
-        if (completed == null) log.debug("跳过互动窗口分片：其他实例持有锁 shardId={}", shardId);
-        log.info("互动窗口分片完成：shardId={} snapshotMaxId={} durationMs={}", shardId, maxId, (System.nanoTime() - started) / 1_000_000);
+        if (summary == null) {
+            log.debug("跳过互动窗口分片：其他实例持有锁 shardId={}", shardId);
+            return;
+        }
+        log.info("互动窗口分片完成：shardId={} snapshotMaxId={} groups={} events={} maxGroupSize={} failedGroups={} durationMs={}",
+                shardId, maxId, summary.groups(), summary.events(), summary.maxGroupSize(), summary.failedGroups(), (System.nanoTime() - started) / 1_000_000);
     }
 
     public boolean flushPost(String postId) {
@@ -112,16 +122,16 @@ public class InteractionWindowAggregator {
         long started = System.nanoTime();
         try {
             int shardId = inbox.shardOf(postId);
-            Boolean completed = lock.withLockWhileOwned(LOCK_PREFIX + shardId, lockTtlSeconds, owned ->
+            ShardFlushSummary summary = lock.withLockWhileOwned(LOCK_PREFIX + shardId, lockTtlSeconds, owned ->
                     processWhileOwned(owned, () -> inbox.pendingForPost(postId), 0, shardId));
-            if (completed == null) log.debug("跳过互动窗口分片：其他实例持有锁 shardId={} postId={}", shardId, postId);
+            if (summary == null) log.debug("跳过互动窗口分片：其他实例持有锁 shardId={} postId={}", shardId, postId);
             return inbox.pendingCountForPost(postId) == 0;
         } finally {
             flushTimer.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
         }
     }
 
-    private Boolean processWhileOwned(BooleanSupplier owned, java.util.function.Supplier<List<InteractionEventInbox.WindowEvent>> dueSupplier,
+    private ShardFlushSummary processWhileOwned(BooleanSupplier owned, java.util.function.Supplier<List<InteractionEventInbox.WindowEvent>> dueSupplier,
             long maxId, int shardId) {
         int groups = 0, count = 0, maxGroup = 0, failures = 0;
         while (owned.getAsBoolean()) {
@@ -161,7 +171,8 @@ public class InteractionWindowAggregator {
             }
             if (blockedGroup || byPost.isEmpty() || failures > 0) break;
         }
-        log.info("互动窗口完成：shardId={} snapshotMaxId={} groups={} events={} maxGroupSize={} failedGroups={}", shardId, maxId, groups, count, maxGroup, failures);
-        return true;
+        return new ShardFlushSummary(groups, count, maxGroup, failures);
     }
+
+    private record ShardFlushSummary(int groups, int events, int maxGroupSize, int failedGroups) { }
 }

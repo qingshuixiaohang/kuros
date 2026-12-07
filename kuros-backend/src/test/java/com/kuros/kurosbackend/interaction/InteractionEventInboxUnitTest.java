@@ -41,11 +41,12 @@ class InteractionEventInboxUnitTest {
         var source = new DriverManagerDataSource("jdbc:h2:mem:inbox-backoff;MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
         var jdbc = new JdbcTemplate(source);
         jdbc.execute("create table interaction_event_inbox (id bigint auto_increment primary key, operation_id varchar(36) unique, post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, status varchar(16), attempts int, next_attempt_at timestamp, received_at timestamp, applied_at timestamp, shard_id int not null default 0)");
+        jdbc.execute("create table interaction_failures (operation_id varchar(36), post_id varchar(36), status varchar(16))");
         var inbox = new InteractionEventInbox(jdbc);
         var event = new InteractionEvent("backoff", "post", "user", InteractionType.LIKE, 1);
         inbox.append(event);
         inbox.recordAttempt(1, 60_000);
-        assertThat(inbox.pendingForPost("post")).isEmpty();
+        assertThat(inbox.findPendingDueForShard(inbox.shardOf("post"), 1, 10)).isEmpty();
         assertThat(jdbc.queryForObject("select attempts from interaction_event_inbox where id=1", Integer.class)).isEqualTo(1);
     }
 
@@ -56,12 +57,36 @@ class InteractionEventInboxUnitTest {
         jdbc.execute("create table interaction_event_inbox (id bigint auto_increment primary key, operation_id varchar(36) unique, post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, status varchar(16), attempts int, next_attempt_at timestamp, received_at timestamp, applied_at timestamp, shard_id int not null default 0)");
         jdbc.execute("create table interaction_failures (operation_id varchar(36), post_id varchar(36), status varchar(16))");
         var inbox = new InteractionEventInbox(jdbc);
-        inbox.append(new InteractionEvent("first", "post", "u1", InteractionType.LIKE, 1));
-        inbox.append(new InteractionEvent("second", "post", "u2", InteractionType.LIKE, 2));
+        String postId = "backoff-post";
+        inbox.append(new InteractionEvent("first", postId, "u1", InteractionType.LIKE, 1));
+        inbox.append(new InteractionEvent("second", postId, "u2", InteractionType.LIKE, 2));
         inbox.recordAttempt(1, 60_000);
-        assertThat(inbox.findPendingDueAfterId(2, 10)).isEmpty();
-        assertThat(inbox.pendingForPostIncludingBackoff("post"))
+        assertThat(inbox.findPendingDueForShard(inbox.shardOf(postId), 2, 10)).isEmpty();
+        assertThat(inbox.pendingForPostIncludingBackoff(postId))
                 .extracting(InteractionEventInbox.WindowEvent::inboxId).containsExactly(1L, 2L);
+    }
+
+    @Test
+    void 跨分片前序待处理行和暂停失败都会阻止后续分片执行() {
+        var source = new DriverManagerDataSource("jdbc:h2:mem:inbox-cross-shard-order;MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
+        var jdbc = new JdbcTemplate(source);
+        jdbc.execute("create table interaction_event_inbox (id bigint auto_increment primary key, operation_id varchar(36) unique, post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, status varchar(16), attempts int, next_attempt_at timestamp, received_at timestamp, applied_at timestamp, shard_id int not null default 0)");
+        jdbc.execute("create table interaction_failures (operation_id varchar(36), post_id varchar(36), status varchar(16))");
+        var inbox = new InteractionEventInbox(jdbc, 16);
+        String postId = "backoff-post";
+        int routedShard = inbox.shardOf(postId);
+        assertThat(routedShard).isNotZero();
+        inbox.append(new InteractionEvent("legacy-first", postId, "u1", InteractionType.LIKE, 1));
+        inbox.append(new InteractionEvent("routed-later", postId, "u2", InteractionType.LIKE, 2));
+        jdbc.update("update interaction_event_inbox set shard_id=0 where operation_id='legacy-first'");
+        inbox.recordAttempt(1, 60_000);
+
+        assertThat(inbox.findPendingDueForShard(routedShard, inbox.snapshotMaxId(), 10)).isEmpty();
+        assertThat(inbox.findActiveShards(inbox.snapshotMaxId())).isEmpty();
+
+        inbox.append(new InteractionEvent("paused-event", "paused-post", "u3", InteractionType.LIKE, 3));
+        jdbc.update("insert into interaction_failures(operation_id, post_id, status) values ('paused-event', 'paused-post', 'PAUSED')");
+        assertThat(inbox.findPendingDueForShard(inbox.shardOf("paused-post"), inbox.snapshotMaxId(), 10)).isEmpty();
     }
 
     @Test
@@ -120,6 +145,7 @@ class InteractionEventInboxUnitTest {
         var inbox = new InteractionEventInbox(jdbc, 4, 2);
         inbox.append(new InteractionEvent("target", "target-post", "u1", InteractionType.LIKE, 1));
         inbox.append(new InteractionEvent("other", "other-post", "u2", InteractionType.LIKE, 2));
+        inbox.append(new InteractionEvent("pending-extra", "pending-post", "u3", InteractionType.LIKE, 3));
         int targetShard = inbox.shardOf("target-post");
         assertThat(inbox.findPendingDueForShard(targetShard, inbox.snapshotMaxId(), 10))
                 .extracting(event -> event.event().eventId()).contains("target").doesNotContain("other");
@@ -133,12 +159,13 @@ class InteractionEventInboxUnitTest {
 
         assertThat(inbox.deleteAppliedBefore(java.time.LocalDateTime.of(2025, 1, 1, 0, 0), 2)).isEqualTo(5);
         assertThat(jdbc.queryForList("select operation_id from interaction_event_inbox order by operation_id", String.class))
-                .containsExactly("other", "target");
+                .containsExactly("other", "pending-extra", "target");
     }
 
     @Test
     void 配置校验拒绝非正分片线程数和清理批次() {
-        for (int[] invalid : java.util.List.of(new int[]{0, 4, 500}, new int[]{16, 0, 500}, new int[]{16, 4, 0})) {
+        for (int[] invalid : java.util.List.of(new int[]{0, 4, 500}, new int[]{-1, 4, 500},
+                new int[]{16, 0, 500}, new int[]{16, -1, 500}, new int[]{16, 4, 0}, new int[]{16, 4, -1})) {
             assertThatThrownBy(() -> new com.kuros.kurosbackend.interaction.event.InteractionWindowSettingsValidator(
                     true, "window", invalid[0], invalid[1], invalid[2])).isInstanceOf(IllegalStateException.class);
         }
