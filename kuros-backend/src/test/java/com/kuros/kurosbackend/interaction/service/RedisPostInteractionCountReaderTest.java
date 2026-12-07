@@ -48,6 +48,55 @@ class RedisPostInteractionCountReaderTest {
         assertThat(redisStore.postIds).containsExactly("post-2", "post-2");
     }
 
+    @Test
+    void cachesWhitelistedInteractionCountsButNeverCachesColdKeys() {
+        TestInteractionRedisStore redisStore = new TestInteractionRedisStore();
+        redisStore.liveCounts.put(InteractionKind.LIKE, 7L);
+        redisStore.liveCounts.put(InteractionKind.FAVORITE, 2L);
+        var postRepository = org.mockito.Mockito.mock(com.kuros.kurosbackend.post.repository.CommunityPostRepository.class);
+        var detector = new com.kuros.kurosbackend.shared.cache.HotKeyDetector(true, 2, 128, 1.08, 10, 2, 0,
+                "interaction:count:like:hot,interaction:count:favorite:hot", () -> 0.0);
+        var detectorProvider = provider(detector);
+        var meterProvider = RedisPostInteractionCountReaderTest.<io.micrometer.core.instrument.MeterRegistry>provider(null);
+        RedisPostInteractionCountReader reader = new RedisPostInteractionCountReader(redisStore, postRepository,
+                detectorProvider, meterProvider, "caffeine", true, 10_000, 10);
+
+        reader.readForPost("hot", () -> 0L, () -> 0L);
+        int afterFirstHotRead = redisStore.kinds.size();
+        reader.readForPost("hot", () -> 0L, () -> 0L);
+        assertThat(redisStore.kinds).hasSize(afterFirstHotRead);
+
+        reader.readForPost("cold", () -> 0L, () -> 0L);
+        int afterFirstColdRead = redisStore.kinds.size();
+        reader.readForPost("cold", () -> 0L, () -> 0L);
+        assertThat(redisStore.kinds).hasSize(afterFirstColdRead + 2);
+        detector.close();
+    }
+
+    @Test
+    void cacheTypeNoneBypassesHotCountCaching() {
+        TestInteractionRedisStore redisStore = new TestInteractionRedisStore();
+        var postRepository = org.mockito.Mockito.mock(com.kuros.kurosbackend.post.repository.CommunityPostRepository.class);
+        var detector = new com.kuros.kurosbackend.shared.cache.HotKeyDetector(true, 2, 128, 1.08, 10, 1, 0, "", () -> 0.0);
+        var detectorProvider = provider(detector);
+        var meterProvider = RedisPostInteractionCountReaderTest.<io.micrometer.core.instrument.MeterRegistry>provider(null);
+        RedisPostInteractionCountReader reader = new RedisPostInteractionCountReader(redisStore, postRepository,
+                detectorProvider, meterProvider, "none", true, 10_000, 10);
+
+        reader.readForPost("hot", () -> 0L, () -> 0L);
+        reader.readForPost("hot", () -> 0L, () -> 0L);
+        assertThat(redisStore.kinds).hasSize(4);
+        detector.close();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> org.springframework.beans.factory.ObjectProvider<T> provider(T value) {
+        org.springframework.beans.factory.ObjectProvider<T> provider = (org.springframework.beans.factory.ObjectProvider<T>)
+                org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+        org.mockito.Mockito.when(provider.getIfAvailable()).thenReturn(value);
+        return provider;
+    }
+
     private static final class TestInteractionRedisStore extends InteractionRedisStore {
 
         private final Map<InteractionKind, Long> liveCounts = new EnumMap<>(InteractionKind.class);

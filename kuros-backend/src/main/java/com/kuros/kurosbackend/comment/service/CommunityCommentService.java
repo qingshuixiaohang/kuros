@@ -98,9 +98,9 @@ public class CommunityCommentService {
                 UUID.randomUUID().toString(), postId, authorId, parentId, content, now
         ));
         postRepository.incrementCommentCount(postId);
-        // 延迟到提交后（审计 H1）：回滚时评论并未入库，缓存却已被清，
-        // 读路径 miss 后回源 DB 再回填——白花一次跨节点失效广播。
-        CacheInvalidationAfterCommit.run(() -> twoLevelCache.evict(CacheNames.POST_DETAIL, postId));
+        // 延迟到提交后（审计 H1）：回滚时评论并未入库，缓存却已被清。
+        // 评论只改变计数，热帖使用本地短窗口吸收并发回源；删帖/审核仍走硬驱逐。
+        CacheInvalidationAfterCommit.run(() -> twoLevelCache.evictSoftIfHot(CacheNames.POST_DETAIL, postId));
         return toResponse(comment, authors);
     }
 
