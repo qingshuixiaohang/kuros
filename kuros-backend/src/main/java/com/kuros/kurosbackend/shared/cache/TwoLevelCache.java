@@ -14,10 +14,14 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Autowired;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.micrometer.core.instrument.MeterRegistry;
 
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
@@ -149,6 +153,11 @@ public class TwoLevelCache {
     private final int lockTtlSeconds;
     private final int spinRetries;
     private final long spinMillis;
+    private final HotKeyDetector hotKeyDetector;
+    private final boolean l1AdmissionEnabled;
+    private final boolean softEvictEnabled;
+    private final MeterRegistry meterRegistry;
+    private final com.github.benmanes.caffeine.cache.Cache<String, Object> hotSoftCache;
 
     /**
      * 本地缓存（L1）回填保护（Issue #206）：固定分段锁 + 每段单调递增的本地代数。
@@ -176,7 +185,16 @@ public class TwoLevelCache {
      *                            而非用旧值放行——任何情况下都不把未校验内容写回内容键，故不引入 ABA。
      */
     public TwoLevelCache(ObjectProvider<CacheManager> cacheManagerProvider,
-                         StringRedisTemplate redis,
+                         StringRedisTemplate redis, DistributedLock distributedLock, String cacheType,
+                         long l2TtlSeconds, long sentinelTtlSeconds, int lockTtlSeconds, int spinRetries,
+                         long spinMillis, long versionTtlSeconds, long degradedTtlSeconds) {
+        this(cacheManagerProvider, redis, distributedLock, cacheType, l2TtlSeconds, sentinelTtlSeconds,
+                lockTtlSeconds, spinRetries, spinMillis, versionTtlSeconds, degradedTtlSeconds,
+                null, null, false, false, 1500);
+    }
+
+    @Autowired
+    public TwoLevelCache(ObjectProvider<CacheManager> cacheManagerProvider, StringRedisTemplate redis,
                          DistributedLock distributedLock,
                          @Value("${spring.cache.type:caffeine}") String cacheType,
                          @Value("${app.cache.l2.ttl-seconds:60}") long l2TtlSeconds,
@@ -185,7 +203,12 @@ public class TwoLevelCache {
                          @Value("${app.cache.spin-retries:3}") int spinRetries,
                          @Value("${app.cache.spin-millis:50}") long spinMillis,
                          @Value("${app.cache.version-ttl-seconds:604800}") long versionTtlSeconds,
-                         @Value("${app.cache.version-degraded-ttl-seconds:20}") long degradedTtlSeconds) {
+                         @Value("${app.cache.version-degraded-ttl-seconds:20}") long degradedTtlSeconds,
+                         ObjectProvider<HotKeyDetector> hotKeyDetectorProvider,
+                         ObjectProvider<MeterRegistry> meterRegistryProvider,
+                         @Value("${app.cache.hotspot.l1-admission-enabled:false}") boolean l1AdmissionEnabled,
+                         @Value("${app.cache.hotspot.soft-evict-enabled:false}") boolean softEvictEnabled,
+                         @Value("${app.cache.hotspot.soft-evict-ttl-ms:1500}") long softEvictTtlMs) {
         this.l1CacheManager = cacheManagerProvider.getIfAvailable();
         this.redis = redis;
         this.distributedLock = distributedLock;
@@ -197,6 +220,13 @@ public class TwoLevelCache {
         this.spinMillis = spinMillis;
         this.versionTtl = Duration.ofSeconds(versionTtlSeconds);
         this.degradedTtl = Duration.ofSeconds(degradedTtlSeconds);
+        this.hotKeyDetector = hotKeyDetectorProvider == null ? null : hotKeyDetectorProvider.getIfAvailable();
+        this.meterRegistry = meterRegistryProvider == null ? null : meterRegistryProvider.getIfAvailable();
+        this.l1AdmissionEnabled = l1AdmissionEnabled;
+        this.softEvictEnabled = softEvictEnabled;
+        this.hotSoftCache = softEvictEnabled && softEvictTtlMs > 0
+                ? Caffeine.newBuilder().expireAfterWrite(softEvictTtlMs, TimeUnit.MILLISECONDS).maximumSize(256).build()
+                : null;
     }
 
     /**
@@ -216,6 +246,8 @@ public class TwoLevelCache {
             return loader.get();
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
+        String hotspotKey = hotkey(cacheName, key);
+        if (hotKeyDetector != null) hotKeyDetector.observe(hotspotKey);
 
         // 本地代数快照：在读 L1/L2/DB 之前记录，回填 L1 前复核。快照早于整个读路径，
         // 因此「读出旧值 → 本节点失效 → 恢复回填」窗口内的任何本地失效都会在复核时被检出并跳过旧值写入。
@@ -230,6 +262,14 @@ public class TwoLevelCache {
                 if (hit != null) {
                     return hit;
                 }
+            }
+        }
+
+        if (hotSoftCache != null) {
+            Object softHit = hotSoftCache.getIfPresent(hotspotKey);
+            if (softHit != null) {
+                recordMetric("cache.hotspot.local.hit", cacheName);
+                return type.cast(softHit);
             }
         }
 
@@ -278,17 +318,20 @@ public class TwoLevelCache {
             return;
         }
         evictLocalL1(cacheName, key);
-        String l2Key = l2Key(cacheName, key);
+        evictL2(cacheName, key, l2Key(cacheName, key));
+        publishEviction(cacheName, key);
+    }
+
+    private void evictL2(String cacheName, String key, String l2Key) {
         if (isVersioned(cacheName)) {
             invalidateVersioned(cacheName, key, l2Key);
-        } else {
-            try {
-                redis.delete(l2Key);
-            } catch (RuntimeException e) {
-                log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
-            }
+            return;
         }
-        publishEviction(cacheName, key);
+        try {
+            redis.delete(l2Key);
+        } catch (RuntimeException e) {
+            log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
+        }
     }
 
     /**
@@ -320,13 +363,30 @@ public class TwoLevelCache {
      * 旧值无法再写回 L1。锁内只做代数推进与 L1 清除，不访问网络或数据库。
      */
     public void evictLocalL1(String cacheName, String key) {
-        if (!enabled) {
+        if (!enabled) return;
+        Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
+        String hotspotKey = hotkey(cacheName, key);
+        localGuard.invalidate(cacheName, key, () -> {
+            if (l1 != null) l1.evict(key);
+            if (hotSoftCache != null) hotSoftCache.invalidate(hotspotKey);
+        });
+    }
+
+    public void evictSoftIfHot(String cacheName, String key) {
+        if (!enabled) return;
+        String hotspotKey = hotkey(cacheName, key);
+        if (!softEvictEnabled || hotSoftCache == null || hotKeyDetector == null || !hotKeyDetector.isHot(hotspotKey)) {
+            evict(cacheName, key);
             return;
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
-        if (l1 != null) {
-            localGuard.invalidate(cacheName, key, () -> l1.evict(key));
-        }
+        localGuard.invalidate(cacheName, key, () -> {
+            Object existing = l1 == null ? null : l1.get(key, Object.class);
+            if (existing != null) hotSoftCache.asMap().putIfAbsent(hotspotKey, existing);
+            if (l1 != null) l1.evict(key);
+        });
+        evictL2(cacheName, key, l2Key(cacheName, key));
+        recordMetric("cache.hotspot.soft.evict", cacheName);
     }
 
     /** 向 cache:evict:{cacheName} 频道广播失效键。广播失败不阻断写：其他节点由 L1 短 TTL 兜底收敛。 */
@@ -410,10 +470,24 @@ public class TwoLevelCache {
      * L1 为 null（如 {@code spring.cache.type=none} 或未登记的缓存名）时跳过，与各调用点原判空一致。
      */
     private void backfillL1(String cacheName, String key, long localEpoch, Cache l1, Object value) {
-        if (l1 == null) {
+        if (l1 == null) return;
+        String hotspotKey = hotkey(cacheName, key);
+        if (l1AdmissionEnabled && hotKeyDetector != null && !hotKeyDetector.isHot(hotspotKey)) {
+            recordMetric("cache.hotspot.l1.rejected", cacheName);
             return;
         }
         localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, value));
+        if (l1AdmissionEnabled) recordMetric("cache.hotspot.l1.admitted", cacheName);
+    }
+
+    private void backfillL1Unconditional(String cacheName, String key, long localEpoch, Cache l1, Object value) {
+        if (l1 != null) localGuard.commitBackfill(cacheName, key, localEpoch, () -> l1.put(key, value));
+    }
+
+    private static String hotkey(String cacheName, String key) { return cacheName + ":" + key; }
+
+    private void recordMetric(String name, String cache) {
+        if (meterRegistry != null) meterRegistry.counter(name, "cache", cache).increment();
     }
 
     /**
@@ -438,7 +512,7 @@ public class TwoLevelCache {
             // 显式接受「降级 + 有界」语义，且写入的正是当次 loader 的 DB 结果，非旧值放行。
             T degraded = loader.get();
             if (degraded != null) {
-                backfillL1(cacheName, key, localEpoch, l1, degraded);
+                backfillL1Unconditional(cacheName, key, localEpoch, l1, degraded);
             }
             return degraded;
         }
@@ -451,7 +525,7 @@ public class TwoLevelCache {
             setDegraded(l2Key);
             T degraded = loader.get();
             if (degraded != null) {
-                backfillL1(cacheName, key, localEpoch, l1, degraded);
+                backfillL1Unconditional(cacheName, key, localEpoch, l1, degraded);
             }
             return degraded;
         }

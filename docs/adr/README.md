@@ -11,6 +11,7 @@
 | 点赞到最终落库 | [0004 互动写路径](0004-async-interaction-rocketmq.md) → [0015 窗口聚合](0015-interaction-window-aggregation.md) | [互动计数校准](../learning/24-periodic-interaction-count-reconciliation.md) |
 | 发帖到可搜索 | [0007 全文检索与 CDC](0007-fulltext-search-cdc.md) | [搜索与索引复盘](../learning/14-fulltext-search-cdc.md) |
 | 确认举报并处置内容 | [0013 举报处置写边界](0013-report-moderation-write-boundary.md) | [举报处置复盘](../learning/27-report-moderation-boundary.md) |
+| 热点帖子详情与互动计数缓存治理 | [0016 HeavyKeeper 热点缓存治理](0016-heavykeeper-hotkey-cache-governance.md) | [缓存与游标分页](0006-read-path-hardening.md) → [详情读取互动计数](0009-post-interaction-read-boundary.md) |
 | 接口报错后定位请求 | [0014 应用层错误契约](0014-application-api-error-contract.md) → [0010 请求 ID](0010-request-id-propagation.md) | [API 契约](../api-contract.md)、[监控指标复盘](../learning/07-actuator-micrometer.md)、[限流复盘](../learning/04-sentinel-rate-limiting.md) |
 
 ADR 保留决策当时的问题、替代方案和代价。读到旧计划或当时的限制时，从关联配置、代码和验证记录确认现状。若是为了继续帖子列表压测，从 0006 开始，分别看列表计数、分页取数和详情缓存三个问题。
