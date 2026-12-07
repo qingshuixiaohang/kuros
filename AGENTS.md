@@ -29,7 +29,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 ## Orca Orchestration 速查
 
 - 启动 Claude Code worker（保留 `mattpocock-skills`，跳过无效的根目录 `pnpm install` setup hook）：`orca orchestration worker-start --environment local --agent claude --model codex/gpt-6.2-sol --effort high --setup skip --worktree <selector|new-child> --task-title "<title>" --spec-file <path> --json`
-- **模型优先级与额度策略**：日常编码 worker 默认走 **`codex/gpt-6.2-sol`**（主力开发，复杂架构设计已在主工作区与 Gemini 对齐完毕，worker 无需使用高耗额的 `astra`）；明确轻量简单任务可用 `codex/gpt-6-luna`；正常按任务复杂度使用额度、不刻意限制 worker 数量；仅在触发限流或额度吃紧时降级到 `--model workbuddy/deepseek-v4.1-flash[1m]`（DeepSeek WorkBuddy）。
+- **模型优先级与额度策略**：日常编码 worker 默认走 **`codex/gpt-6.2-sol`**（主力开发，复杂架构设计已在主工作区与 Gemini 对齐完毕，worker 无需使用高耗额的 `astra`）；明确轻量简单任务、或触发限流 / 额度吃紧时，直接使用 `--model workbuddy/deepseek-v4.1-flash[1m]`（DeepSeek WorkBuddy），把 Plus 额度留给核心编码；正常按任务复杂度使用额度、不刻意限制 worker 数量。
 - 查看 worker 状态：`orca orchestration worker-show --environment local --dispatch <dispatch_id> --json`
 - 追问或返工：`orca orchestration send --environment local --to dispatch:<dispatch_id> --body-file <path>`
 - 终止 worker：`orca orchestration worker-stop --environment local --dispatch <dispatch_id>`
