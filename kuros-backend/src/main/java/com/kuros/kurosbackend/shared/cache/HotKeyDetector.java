@@ -1,7 +1,10 @@
 package com.kuros.kurosbackend.shared.cache;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -16,11 +19,14 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.DoubleSupplier;
 
 @Component
 public class HotKeyDetector implements AutoCloseable {
+    private static final Logger log = LoggerFactory.getLogger(HotKeyDetector.class);
+
     private final boolean enabled;
     private final int depth;
     private final int width;
@@ -36,6 +42,7 @@ public class HotKeyDetector implements AutoCloseable {
     private final PriorityQueue<Entry> minHeap = new PriorityQueue<>(Comparator.comparingInt(Entry::count));
     private volatile Set<String> hotKeysSnapshot = Set.of();
 
+    @Autowired
     public HotKeyDetector(
             @Value("${app.cache.hotspot.enabled:true}") boolean enabled,
             @Value("${app.cache.hotspot.depth:4}") int depth,
@@ -47,21 +54,24 @@ public class HotKeyDetector implements AutoCloseable {
             @Value("${app.cache.hotspot.whitelist:}") String whitelist,
             @Value("${spring.cache.type:caffeine}") String cacheType,
             ObjectProvider<MeterRegistry> meterRegistryProvider) {
-        this(enabled && !"none".equalsIgnoreCase(cacheType), depth, width, decayBase, topK, threshold, decayIntervalMs, whitelist, Math::random);
-        MeterRegistry registry = meterRegistryProvider.getIfAvailable();
+        this(enabled && !"none".equalsIgnoreCase(cacheType), depth, width, decayBase, topK, threshold,
+                decayIntervalMs, whitelist, () -> ThreadLocalRandom.current().nextDouble());
+        MeterRegistry registry = meterRegistryProvider == null ? null : meterRegistryProvider.getIfAvailable();
         if (registry != null) {
             registry.gauge("cache.hotspot.detected.count", this, detector -> detector.currentHotKeys().size());
         }
     }
 
     public HotKeyDetector(boolean enabled, int depth, int width, double decayBase, int topK,
-                          int threshold, long decayIntervalMs, String whitelist) {
-        this(enabled, depth, width, decayBase, topK, threshold, decayIntervalMs, whitelist, Math::random);
+                           int threshold, long decayIntervalMs, String whitelist) {
+        this(enabled, depth, width, decayBase, topK, threshold, decayIntervalMs, whitelist,
+                () -> ThreadLocalRandom.current().nextDouble());
     }
 
-    public HotKeyDetector(boolean enabled, int depth, int width, double decayBase, int topK,
-                          int threshold, long decayIntervalMs, String whitelist, DoubleSupplier randomSupplier) {
-        if (depth < 1 || width < 1 || !(decayBase > 1.0) || topK < 1 || threshold < 1 || decayIntervalMs < 0) {
+    HotKeyDetector(boolean enabled, int depth, int width, double decayBase, int topK,
+                    int threshold, long decayIntervalMs, String whitelist, DoubleSupplier randomSupplier) {
+        if (depth < 1 || width < 1 || !Double.isFinite(decayBase) || decayBase <= 1.0
+                || topK < 1 || threshold < 1 || decayIntervalMs < 0) {
             throw new IllegalArgumentException("Invalid hotspot detector configuration");
         }
         this.enabled = enabled;
@@ -70,7 +80,9 @@ public class HotKeyDetector implements AutoCloseable {
         this.decayBase = decayBase;
         this.topK = topK;
         this.threshold = threshold;
-        this.randomSupplier = randomSupplier;
+        this.randomSupplier = randomSupplier == null
+                ? () -> ThreadLocalRandom.current().nextDouble()
+                : randomSupplier;
         this.counters = new AtomicLongArray(Math.multiplyExact(depth, width));
         this.whitelist = parseWhitelist(whitelist);
         for (int i = 0; i < decayProbs.length; i++) decayProbs[i] = Math.pow(decayBase, -i);
@@ -81,7 +93,11 @@ public class HotKeyDetector implements AutoCloseable {
                 return thread;
             });
             scheduler.scheduleAtFixedRate(() -> {
-                try { decay(); } catch (Throwable ignored) { }
+                try {
+                    decay();
+                } catch (RuntimeException e) {
+                    log.warn("热点检测定时衰减失败", e);
+                }
             }, decayIntervalMs, decayIntervalMs, TimeUnit.MILLISECONDS);
         } else {
             scheduler = null;
@@ -169,19 +185,39 @@ public class HotKeyDetector implements AutoCloseable {
         synchronized (this) {
             Integer old = tracked.get(key);
             if (old != null) {
-                if (count > old) { tracked.put(key, count); rebuildHeap(); publishSnapshot(); }
+                if (count > old) {
+                    tracked.put(key, count);
+                    discardStaleHeapHeads();
+                }
                 return;
             }
+            discardStaleHeapHeads();
             if (tracked.size() == topK && minHeap.peek().count() >= count) return;
-            if (tracked.size() == topK) tracked.remove(minHeap.poll().key());
+            if (tracked.size() == topK) {
+                String evictedKey = minHeap.poll().key();
+                tracked.remove(evictedKey);
+                minHeap.removeIf(entry -> entry.key().equals(evictedKey));
+            }
             tracked.put(key, count);
-            rebuildHeap();
+            minHeap.add(new Entry(key, count));
             publishSnapshot();
         }
     }
 
-    private void addTracked(String key, int count) { tracked.put(key, count); minHeap.add(new Entry(key, count)); }
-    private void rebuildHeap() { minHeap.clear(); tracked.forEach((key, count) -> minHeap.add(new Entry(key, count))); }
+    private void addTracked(String key, int count) {
+        tracked.put(key, count);
+        minHeap.add(new Entry(key, count));
+    }
+
+    private void discardStaleHeapHeads() {
+        while (!minHeap.isEmpty()) {
+            Entry head = minHeap.peek();
+            Integer currentCount = tracked.get(head.key());
+            if (currentCount != null && currentCount == head.count()) return;
+            minHeap.poll();
+            if (currentCount != null) minHeap.add(new Entry(head.key(), currentCount));
+        }
+    }
     private void publishSnapshot() {
         hotKeysSnapshot = Set.copyOf(tracked.keySet());
     }

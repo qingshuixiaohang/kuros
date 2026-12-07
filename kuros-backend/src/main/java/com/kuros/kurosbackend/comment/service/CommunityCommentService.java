@@ -71,8 +71,8 @@ public class CommunityCommentService {
         return new PageResult<>(items, new PageMeta(normalizedPage, normalizedPageSize, comments.getTotalElements(), comments.getTotalPages()));
     }
 
-    // 评论创建后驱逐帖子详情两级缓存（commentCount 是缓存内容字段），确保下次查询获取最新评论数。
-    // 切片 #13：从 @CacheEvict 迁为 twoLevelCache.evict——注解只清 L1 Caffeine，清不掉 L2 Redis，会留下陈旧内容。
+    // 评论创建后失效帖子详情两级缓存（commentCount 是缓存内容字段）；热点帖子使用短期软驱逐吸收并发回源。
+    // 其他写路径与删除/审核处置继续调用硬驱逐，避免已删除内容从软缓存返回。
     @Transactional
     public CommentResponse create(String postId, String authorId, CreateCommentRequest request) {
         ensurePublishedPost(postId);

@@ -156,7 +156,6 @@ public class TwoLevelCache {
     private final HotKeyDetector hotKeyDetector;
     private final boolean l1AdmissionEnabled;
     private final boolean softEvictEnabled;
-    private final long softEvictTtlMs;
     private final MeterRegistry meterRegistry;
     private final com.github.benmanes.caffeine.cache.Cache<String, Object> hotSoftCache;
 
@@ -225,7 +224,6 @@ public class TwoLevelCache {
         this.meterRegistry = meterRegistryProvider == null ? null : meterRegistryProvider.getIfAvailable();
         this.l1AdmissionEnabled = l1AdmissionEnabled;
         this.softEvictEnabled = softEvictEnabled;
-        this.softEvictTtlMs = softEvictTtlMs;
         this.hotSoftCache = softEvictEnabled && softEvictTtlMs > 0
                 ? Caffeine.newBuilder().expireAfterWrite(softEvictTtlMs, TimeUnit.MILLISECONDS).maximumSize(256).build()
                 : null;
@@ -270,7 +268,7 @@ public class TwoLevelCache {
         if (hotSoftCache != null) {
             Object softHit = hotSoftCache.getIfPresent(hotspotKey);
             if (softHit != null) {
-                recordMetric("cache.hotspot.local.hit", "postDetailSoft");
+                recordMetric("cache.hotspot.local.hit", cacheName);
                 return type.cast(softHit);
             }
         }
@@ -320,17 +318,20 @@ public class TwoLevelCache {
             return;
         }
         evictLocalL1(cacheName, key);
-        String l2Key = l2Key(cacheName, key);
+        evictL2(cacheName, key, l2Key(cacheName, key));
+        publishEviction(cacheName, key);
+    }
+
+    private void evictL2(String cacheName, String key, String l2Key) {
         if (isVersioned(cacheName)) {
             invalidateVersioned(cacheName, key, l2Key);
-        } else {
-            try {
-                redis.delete(l2Key);
-            } catch (RuntimeException e) {
-                log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
-            }
+            return;
         }
-        publishEviction(cacheName, key);
+        try {
+            redis.delete(l2Key);
+        } catch (RuntimeException e) {
+            log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e);
+        }
     }
 
     /**
@@ -363,13 +364,12 @@ public class TwoLevelCache {
      */
     public void evictLocalL1(String cacheName, String key) {
         if (!enabled) return;
-        evictLocalL1Only(cacheName, key);
-        if (hotSoftCache != null) hotSoftCache.invalidate(hotkey(cacheName, key));
-    }
-
-    private void evictLocalL1Only(String cacheName, String key) {
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
-        if (l1 != null) localGuard.invalidate(cacheName, key, () -> l1.evict(key));
+        String hotspotKey = hotkey(cacheName, key);
+        localGuard.invalidate(cacheName, key, () -> {
+            if (l1 != null) l1.evict(key);
+            if (hotSoftCache != null) hotSoftCache.invalidate(hotspotKey);
+        });
     }
 
     public void evictSoftIfHot(String cacheName, String key) {
@@ -380,15 +380,12 @@ public class TwoLevelCache {
             return;
         }
         Cache l1 = l1CacheManager != null ? l1CacheManager.getCache(cacheName) : null;
-        Object existing = l1 == null ? null : l1.get(key, Object.class);
-        if (existing != null && hotSoftCache.getIfPresent(hotspotKey) == null) hotSoftCache.put(hotspotKey, existing);
-        evictLocalL1Only(cacheName, key);
-        String l2Key = l2Key(cacheName, key);
-        if (isVersioned(cacheName)) invalidateVersioned(cacheName, key, l2Key);
-        else {
-            try { redis.delete(l2Key); }
-            catch (RuntimeException e) { log.warn("L2 缓存删除失败 cacheName={} key={}", cacheName, key, e); }
-        }
+        localGuard.invalidate(cacheName, key, () -> {
+            Object existing = l1 == null ? null : l1.get(key, Object.class);
+            if (existing != null) hotSoftCache.asMap().putIfAbsent(hotspotKey, existing);
+            if (l1 != null) l1.evict(key);
+        });
+        evictL2(cacheName, key, l2Key(cacheName, key));
         recordMetric("cache.hotspot.soft.evict", cacheName);
     }
 
