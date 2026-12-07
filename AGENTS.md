@@ -22,14 +22,14 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 ## 项目档位与环境真值
 
-- **默认项目档位**：个人简历全栈原型。除非用户明确要求压测、全量多容器 E2E 或生产级加固，否则默认交付「核心实现 + 无 Docker 确定性单元测试」，不主动展开重型压测与多容器 E2E。
+- **默认项目档位**：个人简历全栈原型。除非用户明确要求压测、全量多容器 E2E 或生产级加固，否则默认交付「核心实现 + 无 Docker 确定性单元测试」，不主动展开重型压测与多容器 E2E；是否采用 `to-spec` / `to-tickets` 与拆单并行由模型按任务复杂度自主判断，不受档位一刀切限制。
 - **单一编排入口**：多阶段拆单或并行开发优先用 Orca `/orchestration` 派发可见 worker，不使用不可见的后台 `Workflow`。
 - **本地环境真值**：本机默认无运行中 Docker daemon，后端日常验证走 `./mvnw test -DexcludedGroups=integration`；`git` / Bash 环境下使用 POSIX 命令（`ls` / `grep` / `cat`），不要敲 PowerShell cmdlet。
 
 ## Orca Orchestration 速查
 
 - 启动 Claude Code worker（保留 `mattpocock-skills`）：`orca orchestration worker-start --environment local --agent claude --model codex/gpt-6-luna --effort high --worktree <selector|new-child> --task-title "<title>" --spec-file <path> --json`
-- **模型优先级与额度策略**：优先走 ChatGPT 路线（`codex/gpt-6-luna` 等），但用户为 **ChatGPT Plus 套餐**（额度有限，避免无谓拆过多 worker 或反复返工）；额度吃紧、限流或轻量任务降级时，改用 `--model workbuddy/deepseek-v4.1-flash[1m]`（DeepSeek WorkBuddy）。
+- **模型优先级与额度策略**：优先走 ChatGPT 路线（`codex/gpt-6-luna` 等），正常按任务复杂度使用额度，不刻意限制 worker 数量；仅在触发限流、额度吃紧或明确轻量任务时，改用 `--model workbuddy/deepseek-v4.1-flash[1m]`（DeepSeek WorkBuddy）。
 - 查看 worker 状态：`orca orchestration worker-show --environment local --dispatch <dispatch_id> --json`
 - 追问或返工：`orca orchestration send --environment local --to dispatch:<dispatch_id> --body-file <path>`
 - 终止 worker：`orca orchestration worker-stop --environment local --dispatch <dispatch_id>`
