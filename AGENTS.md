@@ -28,7 +28,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 ## Orca Orchestration 速查
 
-- 启动 Codex worker：`orca orchestration worker-start --environment local --agent codex --model gpt-6-luna --effort high --worktree <selector|new-child> --task-title "<title>" --spec-file <path> --json`
+- 启动 Claude Code worker（保留 `mattpocock-skills`）：`orca orchestration worker-start --environment local --agent claude --model codex/gpt-6-luna --effort high --worktree <selector|new-child> --task-title "<title>" --spec-file <path> --json`
+- **模型优先级与额度策略**：优先走 ChatGPT 路线（`codex/gpt-6-luna` 等），但用户为 **ChatGPT Plus 套餐**（额度有限，避免无谓拆过多 worker 或反复返工）；额度吃紧、限流或轻量任务降级时，改用 `--model workbuddy/deepseek-v4.1-flash[1m]`（DeepSeek WorkBuddy）。
 - 查看 worker 状态：`orca orchestration worker-show --environment local --dispatch <dispatch_id> --json`
 - 追问或返工：`orca orchestration send --environment local --to dispatch:<dispatch_id> --body-file <path>`
 - 终止 worker：`orca orchestration worker-stop --environment local --dispatch <dispatch_id>`
