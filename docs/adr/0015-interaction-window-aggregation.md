@@ -26,7 +26,9 @@
 - `window`：消费者写 inbox，聚合器按调度周期处理；
 - `drain`：消费者写 inbox 后立即尝试该帖刷新；inbox 提交即 ack，刷新失败留给定时聚合器重试，仍保留 inbox 持久化与失败隔离。
 
-聚合器使用 Redis 分布式锁单飞；首版不实现多实例分片。每个帖子组是一个事务，整组失败后按事件前缀逐条提交，第一条失败事件按指数退避并将该帖阻塞为 `PAUSED`，其他帖子继续处理。
+V22 为 `interaction_event_inbox` 增加 `shard_id` 和 `(shard_id, status, next_attempt_at, id)` 索引。分片数由 `app.interaction.window.shard-count` 配置，帖子按 `post_id.hashCode()` 稳定路由；部署时所有实例必须使用相同分片数，否则同一帖子可能由不同实例使用不同锁键，破坏单帖互斥。调度器先取 `maxId` 快照，再查询确有到期可执行事件的分片，并向专用固定线程池并行提交分片任务；单个调度线程等待本轮任务结束后再进入下一轮。每个分片使用独立 Redis 锁 `lock:interaction-window-aggregator:shard:{shardId}`。每个帖子组仍是一个事务，整组失败后按事件前缀逐条提交，第一条失败事件按指数退避并将该帖阻塞为 `PAUSED`，其他帖子继续处理。
+
+清理 `APPLIED` 行采用有序 ID 查询加 `IN` 删除的小批次循环，不使用数据库特有的 `DELETE ... ORDER BY ... LIMIT` 语法；批次由 `app.interaction.window.cleanup-batch-size` 控制。
 
 ## 备选与拒绝理由
 
@@ -35,13 +37,14 @@
 - **只依赖 RocketMQ 重投**：没有独立可查询的失败状态，无法在 broker 消息过期后由管理员恢复；也不能表达按帖阻塞。
 - **在 `MessageListenerOrderly` 的 `messages` 列表上批处理**：只覆盖一次拉取，不是墙钟窗口，且无法跨拉取合并。
 - **Redis Stream / 定时批量落库**：需要额外的事件保留、重试和顺序机制，且偏离当前 RocketMQ 主线；仅作为对比方案保留在 `DESIGN-COMPARISON.md`。
-- **多实例分片聚合器**：首版单飞已经能消除同帖并发写；分片需要 claim/lease 和更复杂的故障语义，当前规模不值得。
+- **数据库 claim/lease 分片**：当前用稳定 `post_id` 分片和分片级 Redis 锁隔离并行任务，暂不引入 inbox 行 claim/lease 状态与恢复协议。
 
 ## 影响与代价
 
 - 写路径增加一次 inbox `INSERT`；聚合延迟由 `flush-interval-ms` 与调度抖动决定，默认 200ms 级别。
 - 同一帖子组的事务持锁时间可能比单事件长，需要用 `batch-size`、组大小监控和对照测量控制；若实测退化，可切回 `legacy`。
 - 失败帖子会积压 `PENDING` 行，需要监控 `interaction.window.pending.count`、`oldest.pending.age.ms`、`paused.count` 并配置告警。
+- `shard-count` 是部署级一致性约束：滚动部署期间及所有同时运行实例必须使用相同值。修改分片数前应先停止旧配置实例，避免同帖跨锁并发。专用工作线程数与调度池分离，调度池保持 `spring.task.scheduling.pool.size=4`。
 - 计数版本按每帖每 kind 每窗口递增一次；净变化为 0 时不递增，保持与对账版本围栏兼容。
 - `APPLIED` inbox 行默认保留 7 天后由每日清理任务删除；`PENDING`/`PAUSED` 永不自动删除。
 - 不改变 HTTP API、操作编号确认语义或 `PostInteractionResponse` 字段。

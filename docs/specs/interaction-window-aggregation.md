@@ -20,8 +20,8 @@ The consumer sequence is:
 The aggregator sequence is:
 
 1. Take a snapshot of the maximum pending inbox id so events arriving during the run stay for the next window.
-2. Select due `PENDING` rows with `next_attempt_at <= now` and `id <= snapshotMaxId`, excluding posts that have a `PAUSED` failure. A row is also suppressed while an earlier `PENDING` row for the same post is still in backoff, so a later event can never jump ahead of an earlier one.
-3. Group rows by `post_id`, preserving inbox-id order.
+2. Query distinct active `shard_id` values containing due, executable `PENDING` rows at or below the snapshot. This query uses the same `PAUSED` failure and earlier-backoff exclusions as the due-row query, so empty or fully blocked shards are not locked.
+3. Submit one task per active shard to the dedicated fixed worker pool. Each task acquires only `lock:interaction-window-aggregator:shard:{shardId}`, reads rows for that shard ordered by inbox id, and groups rows by `post_id`. The single scheduled method waits for every shard task before returning, so fixed-delay scheduling applies backpressure between rounds.
 4. For each group, call `InteractionProjectionService.applyWindow(postId, events)` in one MySQL transaction: lock the post row once, fold per-user final states, write relationship rows once per changed user, update each counter kind once with the net delta, insert `interaction_operations`, and mark the inbox rows `APPLIED`.
 5. After commit, invalidate Redis keys by `(kind, postId, userId)`, rebuild the recent-likes list, clear `cache_pending`, and resolve matching failure records. Cache failures leave `cache_pending=true` for the existing recovery job.
 
@@ -46,7 +46,8 @@ The aggregator sequence is:
 - `post_id`, `user_id`, `operation_type`, `occurred_at` copied from the event;
 - `status` with `PENDING`, `APPLIED`, `PAUSED`;
 - `attempts`, `next_attempt_at`, `received_at`, `applied_at`;
-- indexes on `(status, next_attempt_at, id)` and `(post_id, status, id)`.
+- indexes on `(status, next_attempt_at, id)` and `(post_id, status, id)`;
+- `V22` adds `shard_id INT NOT NULL DEFAULT 0` and `(shard_id, status, next_attempt_at, id)` for due-row shard scans. Existing rows migrate into shard 0; newly appended rows use deterministic `(postId.hashCode() & 0x7fffffff) % shardCount` routing.
 
 The unique constraint is handled by catching `DuplicateKeyException` and comparing `post_id`, `user_id`, and `operation_type`; a different business identity raises `INTERACTION_OPERATION_CONFLICT`. Different `occurred_at` values for the same operation are treated as a duplicate.
 
@@ -62,6 +63,9 @@ The mode is selected by `app.interaction.window.mode` (`APP_INTERACTION_WINDOW_M
 | `app.interaction.window.lock-ttl-seconds` | `30` | Redis single-flight lock TTL |
 | `app.interaction.window.max-attempts` | `3` | failures before an event is marked `PAUSED` |
 | `app.interaction.window.retention-days` | `7` | days to keep `APPLIED` inbox rows; `PENDING`/`PAUSED` are never deleted |
+| `app.interaction.window.shard-count` | `16` | stable `post_id` shard count; all concurrently running instances must match |
+| `app.interaction.window.worker-threads` | `4` | fixed worker count for shard aggregation; separate from the scheduler pool |
+| `app.interaction.window.cleanup-batch-size` | `500` | maximum rows selected per retention-delete batch |
 
 `InteractionWindowSettingsValidator` fails application startup when async interaction is disabled but a non-`legacy` mode is configured. `InteractionWindowMode.parse` is the single parser for all mode values. `InteractionInboxCleanup` deletes only `APPLIED` rows older than the retention cutoff on a daily schedule.
 
@@ -121,7 +125,8 @@ Each flush logs snapshot max id, group count, event count, largest group, failur
 
 - No HTTP API or response-contract change.
 - No transactional outbox for the broker send path.
-- No multi-instance sharded aggregator; the first version uses a single-flight lock.
+- No inbox row claim/lease protocol; shard-level Redis locks coordinate each stable shard across instances.
+- Changing `shard-count` requires a coordinated deployment in which old and new shard-count configurations do not run concurrently.
 - No change to the Redis-first read path or the count-reconciliation truth model.
 - No production capacity, throughput or latency claims without measured comparison data.
 - No repair of broker retention loss; `interaction_bindings` is not an outbox.
