@@ -67,6 +67,4 @@ jobs:
       - name: Compile main and test sources
         run: chmod +x mvnw && ./mvnw test-compile
       - name: Run fast unit tests
-        run: >
-          ./mvnw test
-          -Dtest='!*IntegrationTest,!*ComponentTest,!*MeasurementTest,!KurosBackendApplicationTests,!RocketMqInteractionEventPublisherTest,!PostCdcFailureRecoveryTest,!PostCdcFailureServiceTest,!InternalTokenRequestInterceptorTest,!ElasticsearchIkSpikeTest,!MinIOStorageStrategyTest,!PostExcerptSummarizeTest'
+        run: ./mvnw test -DexcludedGroups=integration

@@ -11,6 +11,7 @@ import com.kuros.kurosbackend.shared.api.CursorPageResult;
 import com.kuros.kurosbackend.shared.exception.AuthRequestException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -37,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 3. hasMore/nextCursor：还有下一页时 hasMore=true 且 nextCursor 非空，末页 hasMore=false 且 nextCursor=null；
  * 4. 空 timeline → 空页；非法游标 → INVALID_CURSOR。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

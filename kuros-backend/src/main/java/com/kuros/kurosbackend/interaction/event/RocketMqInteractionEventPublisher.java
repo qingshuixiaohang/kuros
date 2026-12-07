@@ -66,7 +66,8 @@ public class RocketMqInteractionEventPublisher implements InteractionEventPublis
                 ex.getResponseCode() == ClientErrorCode.NO_NAME_SERVER_EXCEPTION) {
             return true;
         }
-        return ex.getResponseCode() == -1 && ex.getMessage() != null
-                && ex.getMessage().startsWith("No route info for this topic");
+        String description = ex.getErrorMessage() != null ? ex.getErrorMessage() : ex.getMessage();
+        return ex.getResponseCode() == -1 && description != null
+                && description.startsWith("No route info for this topic");
     }
 }

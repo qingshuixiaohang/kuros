@@ -11,6 +11,7 @@ import com.kuros.kurosbackend.shared.cache.CacheNames;
 import com.kuros.kurosbackend.shared.exception.ResourceNotFoundException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
@@ -37,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 发布/编辑/删除/评论变更经 {@code CacheInvalidationAfterCommit} 在提交后对 {@link CacheNames#POST_DETAIL}
  * 走「版本 INCR + 内容 DEL」的原子失效，使旧内容（含旧空值语义）不残留、新内容可正常回填。
  */
+@Tag("integration")
 @SpringBootTest(properties = "spring.cache.type=caffeine")
 @ActiveProfiles("test")
 @Testcontainers

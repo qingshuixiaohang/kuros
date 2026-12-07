@@ -5,6 +5,7 @@ import com.kuros.kurosbackend.media.storage.MinIOStorageStrategy;
 import com.kuros.kurosbackend.media.storage.StorageStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.annotation.DirtiesContext;
@@ -39,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * 使用与 Compose 相同的仓库 Dockerfile 从 MinIO 源码构建测试镜像。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

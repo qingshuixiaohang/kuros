@@ -57,6 +57,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  *
  * <p>⚠️ 默认跳过（gated）：需真实 ES 容器（自建 ik 镜像），用 {@code -Dkuros.it.es=true} 显式开启——CI 裸 {@code mvn test} 不跑。
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")

@@ -15,6 +15,7 @@ import com.kuros.kurosbackend.user.client.UserDirectoryFacade;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -56,6 +57,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  *   —— 两套契约在同一端点并存，旧页码 UI 调用方零破坏（spec D9）。
  * 非法游标：全局异常处理映射为 400 + { "code": "INVALID_CURSOR" }。
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")

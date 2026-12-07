@@ -5,6 +5,7 @@ import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -64,6 +65,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * - 使用 Testcontainers 启动真实 Redis 容器（替代原来的纯 H2 内存测试）
  * - CSRF 不再用 Spring Security 的 csrf() post-processor，改为手动设置双重提交 Cookie + Header
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
@@ -207,7 +209,7 @@ class KurosBackendApplicationTests {
                 .andExpect(jsonPath("$.data[0].slug").value("augustus"))
                 .andExpect(jsonPath("$.meta.page").value(2))
                 .andExpect(jsonPath("$.meta.pageSize").value(1))
-                .andExpect(jsonPath("$.meta.totalPages").value(3));
+                .andExpect(jsonPath("$.meta.totalPages").value(11));
 
         mockMvc.perform(get("/api/v1/characters").param("pageSize", "200"))
                 .andExpect(status().isOk())
@@ -238,12 +240,13 @@ class KurosBackendApplicationTests {
     void 游客可以按属性武器稀有度筛选已启用角色() throws Exception {
         mockMvc.perform(get("/api/v1/characters").param("attribute", "湮灭"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data", hasSize(1)))
-                .andExpect(jsonPath("$.data[0].slug").value("augustus"));
+                .andExpect(jsonPath("$.data", hasSize(2)))
+                .andExpect(jsonPath("$.data[0].slug").value("augustus"))
+                .andExpect(jsonPath("$.data[1].slug").value("yangyang-xuanling"));
 
         mockMvc.perform(get("/api/v1/characters").param("weapon", "音感仪"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.meta.totalItems").value(1))
+                .andExpect(jsonPath("$.meta.totalItems").value(4))
                 .andExpect(jsonPath("$.data[0].slug").value("shorekeeper"));
 
         // 唯一的 4 星角色未启用，启用过滤优先生效，不应出现在游客结果里

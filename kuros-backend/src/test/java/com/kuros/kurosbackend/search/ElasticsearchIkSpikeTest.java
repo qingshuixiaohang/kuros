@@ -44,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * kuros-es-ik:9.4.5 镜像（docker build -t kuros-es-ik:9.4.5 docker/elasticsearch/）才执行。
  * 与 InteractionRocketMQIntegrationTest 同款门控范式。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

@@ -2,6 +2,7 @@ package com.kuros.kurosbackend.discovery;
 
 import com.kuros.kurosbackend.TestDatabases;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
@@ -29,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 断言的是外部可见状态：通过 Nacos 的 client OpenAPI 查询实例列表，
  * 而不是注入 Spring 内部的注册器对象。
  */
+@Tag("integration")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 @Testcontainers

@@ -33,6 +33,7 @@ import static org.mockito.Mockito.doThrow;
  * <p>重放「按当前状态修正 / 查不到的文档被移除 / 幂等」的**真实索引链路**由
  * {@code PostIndexServiceIntegrationTest} 的重放用例覆盖（真实 ES），本类只覆盖重放的控制逻辑。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Tag("cdc-failure")

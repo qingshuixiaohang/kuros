@@ -1,6 +1,7 @@
 package com.kuros.kurosbackend.shared.lock;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -30,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 失败。定位手法是加一个"每次新建脚本对象"的诊断用例作对照——它通过而
  * 封装失败，差异才浮出来。修复为每次调用本地构造脚本对象。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

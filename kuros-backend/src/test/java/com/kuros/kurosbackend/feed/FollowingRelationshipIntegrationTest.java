@@ -12,6 +12,7 @@ import com.kuros.kurosbackend.user.client.UserBriefDto;
 import com.kuros.kurosbackend.user.client.UserDirectoryFacade;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -32,6 +33,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.when;
 
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

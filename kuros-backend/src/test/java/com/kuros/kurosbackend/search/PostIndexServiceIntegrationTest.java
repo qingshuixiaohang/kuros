@@ -61,6 +61,7 @@ import static org.mockito.Mockito.doAnswer;
  * <p>⚠️ 默认跳过（gated）：需真实 ES 容器（自建 ik 镜像），用 {@code -Dkuros.it.es=true} 显式开启，
  * 与 se-01 spike / InteractionRocketMQIntegrationTest 同款门控——CI 裸 {@code mvn test} 不跑。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

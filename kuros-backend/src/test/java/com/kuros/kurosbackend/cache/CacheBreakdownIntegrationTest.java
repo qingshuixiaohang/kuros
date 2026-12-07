@@ -7,6 +7,7 @@ import com.kuros.kurosbackend.shared.cache.TwoLevelCache;
 import com.kuros.kurosbackend.shared.exception.ResourceNotFoundException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
@@ -47,6 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 并发测试要让「未抢到锁的线程」在自旋窗口内一定等到持锁者重建完（否则降级直查 DB，重建计数会 >1）。
  * 这里把窗口放宽到 10×30ms=300ms，重建 loader 只睡 100ms，确保自旋期间必然读到回填结果、断言稳定。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = {

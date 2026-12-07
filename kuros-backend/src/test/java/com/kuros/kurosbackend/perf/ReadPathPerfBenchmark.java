@@ -8,6 +8,7 @@ import com.kuros.kurosbackend.post.service.CommunityPostService;
 import com.kuros.kurosbackend.shared.cache.TwoLevelCache;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.CacheManager;
@@ -54,6 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 环境诚实声明：数据来自 Testcontainers Redis + 进程内 H2，用于展示「随规模变化的趋势与量级差异」，
  * 非生产 MySQL 的绝对 RT；生产绝对值需在 compose（MySQL 8）环境用同法采集，切勿把此处数字当作线上承诺。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = {

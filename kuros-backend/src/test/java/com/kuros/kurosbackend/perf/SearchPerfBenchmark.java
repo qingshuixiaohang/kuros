@@ -63,6 +63,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * CDC 端到端延迟（发帖→可搜）不在本基准内——它需真实 Canal→binlog→RocketMQ→consumer→ES 全链路，由 S3
  * {@code scripts/search-cdc-smoke.mjs} 在 compose 栈实测。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers
