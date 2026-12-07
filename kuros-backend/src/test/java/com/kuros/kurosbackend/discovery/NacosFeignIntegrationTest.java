@@ -7,6 +7,7 @@ import com.kuros.kurosbackend.UserDirectoryStub;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -40,6 +41,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * register-enabled=false：本测试只需 Feign 作为"消费方"发现 kuros-user，
  * 无需 backend 把自己注册进去（MOCK web 环境本就不触发自动注册，这里再显式关闭以杜绝干扰）。
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")

@@ -60,6 +60,7 @@ import static org.mockito.Mockito.reset;
  * {@code InteractionRocketMQIntegrationTest}）。决策逻辑已由 {@code PostCdcConsumeServiceTest} 纯单测确定性覆盖，
  * 本类专验「真实 broker 下的顺序消费挂起/确认/位点」传输语义，这部分脱离 broker 无法验证。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

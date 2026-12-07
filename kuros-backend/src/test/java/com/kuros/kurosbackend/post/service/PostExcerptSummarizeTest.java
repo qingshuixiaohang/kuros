@@ -7,6 +7,7 @@ import com.kuros.kurosbackend.post.api.CreatePostRequest;
 import com.kuros.kurosbackend.post.api.PostDetailResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -33,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * 连字符还被当 Markdown 列表符号替换成空格（"50f219b7 195a 412f ..."）。
  * 前端发布时不传 excerpt，摘要全靠后端兜底，所以必须在 summarize 处剥语法。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = "spring.cache.type=none")

@@ -8,6 +8,7 @@ import com.kuros.kurosbackend.post.service.PostPublishingService;
 import com.kuros.kurosbackend.user.client.UserDirectoryFacade;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.Cache;
@@ -43,6 +44,7 @@ import static org.mockito.Mockito.verify;
  * @TestPropertySource 覆盖 test profile 的 cache.type 设置，
  * 这样只影响这一个测试类，不会污染其他测试。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = "spring.cache.type=caffeine")

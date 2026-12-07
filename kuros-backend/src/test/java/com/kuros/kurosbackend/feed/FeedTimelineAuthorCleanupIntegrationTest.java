@@ -10,6 +10,7 @@ import com.kuros.kurosbackend.post.api.PostSummaryResponse;
 import com.kuros.kurosbackend.feed.service.FeedService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -45,6 +46,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 3. 存量兼容：改造前写入的纯 postId member 必须仍能正常读出——
  *    线上/本地已有数据不会因为这次改造突然变成空关注流
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

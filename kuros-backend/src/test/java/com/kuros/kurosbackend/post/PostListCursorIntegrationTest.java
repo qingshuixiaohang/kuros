@@ -12,6 +12,7 @@ import com.kuros.kurosbackend.shared.api.PageResult;
 import com.kuros.kurosbackend.shared.exception.AuthRequestException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * 4. offset 端点（findPublished）仍兼容；
  * 5. 非法游标 → INVALID_CURSOR。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

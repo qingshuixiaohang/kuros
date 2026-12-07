@@ -7,6 +7,7 @@ import com.kuros.kurosbackend.post.service.CommunityPostService;
 import com.kuros.kurosbackend.post.service.PostPublishingService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.Cache;
@@ -39,6 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 2. L1 miss（L2 仍在）→ 命中 L2 → 回填 L1；
  * 3. 计数解耦：内容被缓存后，改动 Redis 实时计数，详情返回的计数随之变化（缓存未污染计数）。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = "spring.cache.type=caffeine")

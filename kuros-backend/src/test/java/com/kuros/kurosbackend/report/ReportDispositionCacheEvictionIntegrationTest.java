@@ -23,6 +23,7 @@ import com.kuros.kurosbackend.shared.exception.ResourceNotFoundException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.Cache;
@@ -73,6 +74,7 @@ import static org.mockito.Mockito.doThrow;
  * 与 CacheEvictionPubSubIntegrationTest 同款基架（H2 + Redis 容器 + caffeine 开关），
  * 但这里断言的是「广播确实发生」这一外部可观测行为，而不是 pub/sub 机制本身。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = "spring.cache.type=caffeine")
@@ -254,9 +256,13 @@ class ReportDispositionCacheEvictionIntegrationTest {
         var report = reportService.create("COMMENT", commentId, REPORTER_ID,
                 new CreateReportRequest("ABUSE"));
 
+        awaitSpyMessage(postId, 5000);
+        spyReceived.clear();
+
         commentService.delete(postId, commentId, REPORTER_ID);
-        postService.findPublishedById(postId);
-        Cache l1 = Objects.requireNonNull(cacheManager.getCache(CacheNames.POST_DETAIL));
+        assertThat(awaitSpyMessage(postId, 5000)).isTrue();
+        spyReceived.clear();
+        Cache l1 = warmPostDetailCache(postId);
         assertThat(l1.get(postId)).isNotNull();
         assertThat(redisTemplate.hasKey(L2_POST_DETAIL_PREFIX + postId)).isTrue();
 
@@ -326,6 +332,24 @@ class ReportDispositionCacheEvictionIntegrationTest {
             assertThat(exception.getCode()).isEqualTo("REPORT_ALREADY_HANDLED");
             return false;
         }
+    }
+
+    private Cache warmPostDetailCache(String postId) {
+        Cache l1 = Objects.requireNonNull(cacheManager.getCache(CacheNames.POST_DETAIL));
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            postService.findPublishedById(postId);
+            if (l1.get(postId) != null) {
+                return l1;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return l1;
     }
 
     private String publish(String title) {

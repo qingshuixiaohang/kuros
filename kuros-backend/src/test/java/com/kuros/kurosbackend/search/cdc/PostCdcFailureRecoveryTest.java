@@ -38,6 +38,7 @@ import static org.mockito.Mockito.verify;
  *
  * <p>红→绿：先写此测试驱动 {@link PostCdcFailureService#recoverPaused()} 的实现。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Tag("cdc-failure")

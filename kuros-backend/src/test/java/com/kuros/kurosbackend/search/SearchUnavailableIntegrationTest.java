@@ -35,6 +35,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>⚠️ 默认跳过（gated）：与其它 ES 测试同款 {@code -Dkuros.it.es=true} 门控——虽不需要真实 ES，
  * 但需要 Docker 起 redis 容器供上下文装配，统一进门控档避免拖慢 CI 裸 {@code mvn test}。
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")

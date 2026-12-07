@@ -3,6 +3,7 @@ package com.kuros.kurosbackend.news;
 import com.kuros.kurosbackend.TestDatabases;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -24,6 +25,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 未知 id 返回业务错误码）应该有自己的失败信号，混在大类里一旦红很难
  * 看出是哪个域的问题。
  */
+@Tag("integration")
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")

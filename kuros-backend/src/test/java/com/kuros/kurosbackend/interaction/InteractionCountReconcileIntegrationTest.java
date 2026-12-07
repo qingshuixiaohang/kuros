@@ -19,6 +19,7 @@ import com.kuros.kurosbackend.post.domain.PostStatus;
 import com.kuros.kurosbackend.post.repository.CommunityPostRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -52,6 +53,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * - Redis 计数 TTL 到期后按 DB 基线回填。若 DB 基线本身是错的，
  *   错误会被当作真相固化下来。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers

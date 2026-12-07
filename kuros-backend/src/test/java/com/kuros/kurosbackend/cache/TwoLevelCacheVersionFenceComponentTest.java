@@ -9,6 +9,7 @@ import com.kuros.kurosbackend.user.api.PublicProfileResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
@@ -60,6 +61,7 @@ import static org.mockito.Mockito.when;
  * - 回填 Lua 条件写：版本键缺失/不匹配 → 异常，降级查库且不回填；
  * - 异常期间用短 TTL 降级标记 cache:postDetail:{key}:degraded 限制异常协调尝试频率。
  */
+@Tag("integration")
 @Testcontainers
 class TwoLevelCacheVersionFenceComponentTest {
 

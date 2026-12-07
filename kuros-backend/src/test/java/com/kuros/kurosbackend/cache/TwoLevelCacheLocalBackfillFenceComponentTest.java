@@ -9,6 +9,7 @@ import com.kuros.kurosbackend.user.api.PublicProfileResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
@@ -57,6 +58,7 @@ import static org.mockito.Mockito.when;
  * - 数据库回源分支：用可控 loader 在查库上挂起，失效发生在查库之后、回填之前。
  * 这些挂起点都在「本地代数快照之后、L1 写入之前」，正是本地回填保护要覆盖的窗口。
  */
+@Tag("integration")
 @Testcontainers
 class TwoLevelCacheLocalBackfillFenceComponentTest {
 

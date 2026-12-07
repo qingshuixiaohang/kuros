@@ -5,6 +5,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Feign 经 app.feign.kuros-user.url 直连，秒级；真实 lb 链路另由
  * NacosFeignIntegrationTest 覆盖，两层不重复。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 class InternalTokenRequestInterceptorTest {

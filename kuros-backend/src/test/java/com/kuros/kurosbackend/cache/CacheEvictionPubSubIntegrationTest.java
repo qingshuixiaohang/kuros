@@ -9,6 +9,7 @@ import com.kuros.kurosbackend.shared.cache.TwoLevelCache;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.cache.Cache;
@@ -48,6 +49,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 为什么探针订阅者要「预热」？RedisMessageListenerContainer 的 SUBSCRIBE 是异步建立的，
  * 若容器刚 start 就发消息可能丢失。先发一个 warmup 键并等到探针收到，确认订阅生效后再开始断言。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @TestPropertySource(properties = "spring.cache.type=caffeine")

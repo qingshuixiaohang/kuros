@@ -1,7 +1,7 @@
 name: CI
 
 # 2026-10-03 起 CI 暂停自动触发，改为仅手动（Actions 页面点 "Run workflow"）。
-# 背景：单人开发阶段，日常验证由 AI 按 docs/agents/issue-tracker.md「本地验证分级」
+# 背景：单人开发阶段，日常验证由 AI 按 CODING_STANDARDS.md 与 AGENTS.md「项目档位与环境真值」
 # 在本地完成；全栈冒烟不再每次 push 自动起 12 个容器跑两遍。
 # 恢复全自动：把 on: 段还原为
 #   on:

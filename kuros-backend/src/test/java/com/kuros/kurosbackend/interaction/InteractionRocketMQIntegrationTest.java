@@ -57,6 +57,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * brokerIP1=localhost + 固定端口绑定的原因见 src/test/resources/rocketmq/broker-test.conf 注释。
  */
+@Tag("integration")
 @SpringBootTest
 @ActiveProfiles("test")
 @Testcontainers
