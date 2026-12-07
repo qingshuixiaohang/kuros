@@ -14,6 +14,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+import java.util.concurrent.RejectedExecutionException;
 
 @Configuration
 @ConditionalOnProperty(name = "app.interaction.async.enabled", havingValue = "true")
@@ -28,6 +31,25 @@ public class InteractionStreamConfig {
         this.aggregator = aggregator;
         this.crashPoint = crashPoint;
         this.windowMode = InteractionWindowMode.parse(mode);
+    }
+
+    @Bean(name = "interactionWindowExecutor")
+    public static ThreadPoolTaskExecutor interactionWindowExecutor(
+            @Value("${app.interaction.window.worker-threads:4}") int workerThreads,
+            @Value("${app.interaction.window.shard-count:16}") int shardCount) {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(workerThreads);
+        executor.setMaxPoolSize(workerThreads);
+        executor.setQueueCapacity(Math.max(shardCount, workerThreads * 2));
+        executor.setThreadNamePrefix("interaction-window-worker-");
+        executor.setRejectedExecutionHandler((task, pool) -> {
+            if (pool.isShutdown()) throw new RejectedExecutionException("interaction window executor is shut down");
+            task.run();
+        });
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
     }
 
     @Bean(destroyMethod = "shutdown")

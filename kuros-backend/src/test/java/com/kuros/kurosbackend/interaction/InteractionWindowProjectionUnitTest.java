@@ -37,7 +37,7 @@ class InteractionWindowProjectionUnitTest {
         jdbc.execute("create table interaction_operations (operation_id varchar(36) primary key, post_id varchar(36), user_id varchar(36), operation_type varchar(16), applied_at timestamp not null, cache_pending boolean default true)");
         jdbc.execute("create table post_likes (user_id varchar(36), post_id varchar(36), created_at timestamp not null, primary key(user_id, post_id))");
         jdbc.execute("create table post_favorites (user_id varchar(36), post_id varchar(36), created_at timestamp not null, primary key(user_id, post_id))");
-        jdbc.execute("create table interaction_event_inbox (id bigint auto_increment primary key, operation_id varchar(36) unique, post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, status varchar(16), attempts int default 0, next_attempt_at timestamp, received_at timestamp, applied_at timestamp)");
+        jdbc.execute("create table interaction_event_inbox (id bigint auto_increment primary key, operation_id varchar(36) unique, post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, status varchar(16), attempts int default 0, next_attempt_at timestamp, received_at timestamp, applied_at timestamp, shard_id int not null default 0)");
         jdbc.execute("create table interaction_failures (operation_id varchar(36), post_id varchar(36), user_id varchar(36), operation_type varchar(16), occurred_at bigint, error_type varchar(100), status varchar(16), updated_at timestamp)");
         jdbc.update("insert into posts(id, like_count, favorite_count) values (?, 0, 0)", POST);
         inbox = new InteractionEventInbox(jdbc);
