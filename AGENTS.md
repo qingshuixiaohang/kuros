@@ -24,7 +24,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 - **默认项目档位**：个人简历全栈原型。除非用户明确要求压测、全量多容器 E2E 或生产级加固，否则默认交付「核心实现 + 无 Docker 确定性单元测试」，不主动展开重型压测与多容器 E2E；是否采用 `to-spec` / `to-tickets` 与拆单并行由模型按任务复杂度自主判断，不受档位一刀切限制。
 - **单一编排入口**：多阶段拆单或并行开发优先用 Orca `/orchestration` 派发可见 worker，不使用不可见的后台 `Workflow`。
-- **本地环境真值**：本机默认无运行中 Docker daemon，后端日常验证走 `./mvnw test -DexcludedGroups=integration`；`git` / Bash 环境下使用 POSIX 命令（`ls` / `grep` / `cat`），不要敲 PowerShell cmdlet。
+- **本地环境真值**：本机默认无运行中 Docker daemon，后端日常验证走 `./mvnw test -DexcludedGroups=integration`（Windows / Git Bash 下若 `./mvnw` 因 wrapper 缓存报 `ClassWorlds` 缺失，回退使用 `./mvnw.cmd` 或本机已安装的 `mvn`）；`git` / Bash 环境下使用 POSIX 命令（`ls` / `grep` / `cat`），不要敲 PowerShell cmdlet。
 
 ## Orca Orchestration 速查
 
