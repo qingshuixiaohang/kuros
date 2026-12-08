@@ -44,12 +44,12 @@ public class EdgeRateLimitGlobalFilter implements GlobalFilter, Ordered {
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
-        if (!properties.isEnabled()) {
+        if (!properties.enabled()) {
             return chain.filter(exchange);
         }
         var request = exchange.getRequest();
-        String path = request.getURI().getRawPath();
-        RateLimitGroup group = RateLimitGroup.resolve(request.getMethod(), path);
+        String rawPath = request.getURI().getRawPath();
+        RateLimitGroup group = RateLimitGroup.resolve(request.getMethod(), rawPath);
         if (group == null) {
             return chain.filter(exchange);
         }
@@ -62,10 +62,11 @@ public class EdgeRateLimitGlobalFilter implements GlobalFilter, Ordered {
         long retryAfter = decision.retryAfterSeconds();
         log.warn("request rate limited requestId={} group={} clientIp={} method={} path={} retryAfter={}",
                 request.getHeaders().getFirst(RequestIdGlobalFilter.HEADER_NAME), group.metricTag(), clientIp,
-                request.getMethod(), path, retryAfter);
+                request.getMethod(), rawPath, retryAfter);
         var response = exchange.getResponse();
         response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
         response.getHeaders().setContentType(JSON_UTF8);
+        response.getHeaders().setContentLength(RATE_LIMITED_BODY.length);
         response.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter));
         return response.writeWith(Mono.fromSupplier(() -> response.bufferFactory().wrap(RATE_LIMITED_BODY)));
     }

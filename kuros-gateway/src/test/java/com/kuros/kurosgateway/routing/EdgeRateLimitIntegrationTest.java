@@ -15,14 +15,16 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 @TestPropertySource(properties = {
-        "spring.cloud.nacos.config.enabled=false",
         "app.rate-limit.enabled=true",
         "app.rate-limit.trusted-proxies=",
         "app.rate-limit.auth-write.burst=2",
@@ -63,22 +65,36 @@ class EdgeRateLimitIntegrationTest {
             var bodyHandler = HttpResponse.BodyHandlers.ofString();
 
             for (int count = 1; count <= 2; count++) {
-                var allowed = client.send(login("203.0.113." + count), bodyHandler);
+                var allowed = client.send(login(LOGIN, "203.0.113." + count), bodyHandler);
                 assertThat(allowed.statusCode()).isEqualTo(200);
                 assertThat(allowed.headers().allValues(StubBackend.STUB_HEADER)).containsExactly("user");
                 assertThat(allowed.body()).isEqualTo("login-payload");
                 assertThat(USER.requestCount()).isEqualTo(count);
             }
 
-            var limited = client.send(login("203.0.113.3"), bodyHandler);
+            var limited = client.send(login(LOGIN, "203.0.113.3"), bodyHandler);
             assertThat(limited.statusCode()).isEqualTo(429);
             assertThat(USER.requestCount()).isEqualTo(2);
             assertThat(limited.body()).isEqualTo("{\"code\":\"RATE_LIMITED\",\"message\":\"请求过于频繁，请稍后再试\"}");
+            assertThat(limited.headers().allValues("Content-Type")).containsExactly("application/json;charset=UTF-8");
+            assertThat(limited.headers().firstValueAsLong("Content-Length").orElseThrow())
+                    .isEqualTo(limited.body().getBytes(StandardCharsets.UTF_8).length);
             assertThat(limited.headers().firstValueAsLong("Retry-After").orElseThrow()).isGreaterThanOrEqualTo(1);
             assertThat(limited.headers().allValues("X-Request-Id")).singleElement().asString().matches(
                     "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
             assertThat(limited.headers().allValues("Access-Control-Allow-Origin")).containsExactly(ORIGIN);
             assertThat(limited.headers().allValues("Access-Control-Allow-Credentials")).containsExactly("true");
+            var exposedHeaders = limited.headers().allValues("Access-Control-Expose-Headers").stream()
+                    .flatMap(value -> Arrays.stream(value.split(","))).map(String::trim).toList();
+            assertThat(exposedHeaders).contains("X-XSRF-TOKEN", "Retry-After", "X-Request-Id");
+
+            for (String path : List.of("/%61pi/v1/auth/login", "/api/v1/%61uth/login")) {
+                var encodedLogin = client.send(login(path, "203.0.113.3"), bodyHandler);
+                assertThat(encodedLogin.statusCode()).as("status for %s", path).isEqualTo(429);
+                assertThat(encodedLogin.body()).isEqualTo(limited.body());
+            }
+            assertThat(USER.requestCount()).isEqualTo(2);
+            assertThat(BACKEND.requestCount()).isZero();
 
             var preflight = request(LOGIN).method("OPTIONS", HttpRequest.BodyPublishers.noBody())
                     .header("Origin", ORIGIN).header("Access-Control-Request-Method", "POST").build();
@@ -95,8 +111,8 @@ class EdgeRateLimitIntegrationTest {
         }
     }
 
-    private HttpRequest login(String forwardedIp) {
-        return request(LOGIN).header("Origin", ORIGIN).header("X-Forwarded-For", forwardedIp)
+    private HttpRequest login(String path, String forwardedIp) {
+        return request(path).header("Origin", ORIGIN).header("X-Forwarded-For", forwardedIp)
                 .POST(HttpRequest.BodyPublishers.ofString("login-payload")).build();
     }
 

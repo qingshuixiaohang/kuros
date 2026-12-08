@@ -33,6 +33,37 @@ class ClientIpResolverTest {
     }
 
     @Test
+    void matchesCompressedAndUppercaseIpv6AcrossTrustedProxies() {
+        var request = MockServerHttpRequest.get("/")
+                .remoteAddress(new InetSocketAddress("0:0:0:0:0:0:0:1", 49152))
+                .header(FORWARDED_FOR, "198.51.100.7, 2001:db8::1").build();
+
+        assertThat(new ClientIpResolver("::1,2001:DB8::1").resolve(request)).isEqualTo("198.51.100.7");
+    }
+
+    @Test
+    void normalizesForwardedClientIpv6() {
+        var request = MockServerHttpRequest.get("/")
+                .remoteAddress(new InetSocketAddress("192.0.2.40", 49152))
+                .header(FORWARDED_FOR, "2001:DB8::7").build();
+
+        assertThat(new ClientIpResolver("192.0.2.40").resolve(request)).isEqualTo("2001:db8:0:0:0:0:0:7");
+    }
+
+    @Test
+    void nullTrustedProxiesBehaveLikeAnEmptyList() {
+        var request = MockServerHttpRequest.get("/")
+                .remoteAddress(new InetSocketAddress("192.0.2.40", 49152))
+                .header(FORWARDED_FOR, "203.0.113.77").build();
+        var policy = new EdgeRateLimitProperties.Policy(2, 5);
+        var properties = new EdgeRateLimitProperties(true, 100, 300, null, policy, policy, policy, policy);
+
+        assertThat(properties.trustedProxies()).isEmpty();
+        assertThat(new ClientIpResolver(properties).resolve(request)).isEqualTo("192.0.2.40");
+        assertThat(new ClientIpResolver((String) null).resolve(request)).isEqualTo("192.0.2.40");
+    }
+
+    @Test
     void resolvesRepeatedHeaderFieldsAsOneChain() {
         var request = MockServerHttpRequest.get("/")
                 .remoteAddress(new InetSocketAddress("192.0.2.40", 49152))

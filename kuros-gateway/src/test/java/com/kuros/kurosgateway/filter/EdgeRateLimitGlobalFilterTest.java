@@ -20,6 +20,7 @@ import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
 
 import static com.kuros.kurosgateway.ratelimit.RateLimitGroup.AUTH_WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -89,7 +90,9 @@ class EdgeRateLimitGlobalFilterTest {
         var limiter = mock(EdgeRateLimiter.class);
         when(limiter.tryAcquire(AUTH_WRITE, CLIENT_IP)).thenReturn(new EdgeRateLimiter.Decision(false, 7));
         var filter = new EdgeRateLimitGlobalFilter(properties, new ClientIpResolver(properties), limiter);
-        var exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/api/v1/auth/login?token=query-secret")
+        String rawPath = "/api/v1/auth/%6cogin";
+        var exchange = MockServerWebExchange.from(MockServerHttpRequest.method(HttpMethod.POST,
+                        URI.create(rawPath + "?token=query-secret"))
                 .remoteAddress(new InetSocketAddress(CLIENT_IP, 49152))
                 .header(HttpHeaders.COOKIE, "session=cookie-secret")
                 .header("X-Request-Id", "client-supplied-id").build());
@@ -120,7 +123,7 @@ class EdgeRateLimitGlobalFilterTest {
             assertThat(appender.list).singleElement().satisfies(event -> {
                 assertThat(event.getLevel()).isEqualTo(Level.WARN);
                 assertThat(event.getFormattedMessage()).contains("requestId=" + requestId, "group=auth-write",
-                                "clientIp=" + CLIENT_IP, "method=POST", "path=/api/v1/auth/login", "retryAfter=7")
+                                "clientIp=" + CLIENT_IP, "method=POST", "path=" + rawPath + " ", "retryAfter=7")
                         .doesNotContain("query-secret", "cookie-secret", "client-supplied-id");
             });
         } finally {

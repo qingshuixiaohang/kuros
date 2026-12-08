@@ -3,6 +3,8 @@ package com.kuros.kurosgateway.ratelimit;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
+import java.util.Objects;
+
 @ConfigurationProperties(prefix = "app.rate-limit")
 public record EdgeRateLimitProperties(
         boolean enabled,
@@ -26,10 +28,7 @@ public record EdgeRateLimitProperties(
         validatePolicy("write", write);
         validatePolicy("read", read);
         validatePolicy("default-api", defaultApi);
-    }
-
-    public boolean isEnabled() {
-        return enabled;
+        trustedProxies = Objects.requireNonNullElse(trustedProxies, "");
     }
 
     Policy policyFor(RateLimitGroup group) {
