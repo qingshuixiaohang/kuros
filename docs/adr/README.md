@@ -5,6 +5,7 @@
 | 顺着哪条链路读 | 架构决策 | 补充入口 |
 | --- | --- | --- |
 | 从浏览器请求到业务服务 | [0011 Gateway 与 Nacos](0011-gateway-nacos-discovery.md) → [0003 服务拆分](0003-user-service-split.md) | [前端模块索引](../../front/AGENTS.md)、[Compose 服务配置](../../compose.yml) |
+| 在网关拦截高频 API 请求 | [0017 网关边缘限流](0017-gateway-edge-rate-limiting.md) | [请求 ID](0010-request-id-propagation.md)、[Sentinel 限流复盘](../learning/04-sentinel-rate-limiting.md) |
 | 登录后发帖 | [0001 Cookie 会话](0001-browser-session-cookie.md) → [0002 Sa-Token 与 Redis](0002-distributed-session-satoken-redis.md) | [安全加固复盘](../learning/15-security-hardening-and-test-honesty.md) |
 | 上传图片并关联帖子 | [0012 媒体存储和上传一致性](0012-media-storage-and-upload-consistency.md) → [0008 MinIO 镜像构建](0008-build-minio-from-source.md) | [媒体上传一致性复盘](../learning/28-media-upload-consistency.md) |
 | 打开列表、关注 Feed 或帖子详情 | [0005 关注 Feed](0005-feed-timeline-zset.md) → [0006 缓存与游标分页](0006-read-path-hardening.md) → [0009 详情读取互动计数](0009-post-interaction-read-boundary.md) | [读路径复盘](../learning/13-read-path-hardening.md) |

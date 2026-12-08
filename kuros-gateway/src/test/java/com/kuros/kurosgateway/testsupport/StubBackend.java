@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 进程内桩后端：模拟 kuros-backend / kuros-user 接收网关转发的请求（Q1 决策的"桩服务器"缝）。
@@ -21,6 +22,8 @@ public final class StubBackend {
     public static final String STUB_HEADER = "X-Kuros-Stub";
 
     private final String name;
+    private final int postStatus;
+    private final AtomicInteger requestCount = new AtomicInteger();
     private HttpServer server;
     private volatile String lastMethod;
     private volatile String lastPath;
@@ -36,7 +39,12 @@ public final class StubBackend {
     }
 
     public StubBackend(String name) {
+        this(name, 201);
+    }
+
+    public StubBackend(String name, int postStatus) {
         this.name = name;
+        this.postStatus = postStatus;
     }
 
     public void start() {
@@ -46,6 +54,7 @@ public final class StubBackend {
             throw new UncheckedIOException(e);
         }
         server.createContext("/", exchange -> {
+            requestCount.incrementAndGet();
             lastMethod = exchange.getRequestMethod();
             lastPath = exchange.getRequestURI().getPath();
             lastQuery = exchange.getRequestURI().getRawQuery();
@@ -64,7 +73,7 @@ public final class StubBackend {
             // 网关 globalcors 也会加一套，两套并存即浏览器拒绝的重复头场景——
             // 去重过滤器的回归断言依赖桩复现这个下游行为
             exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "http://localhost:3000");
-            exchange.sendResponseHeaders(isPost ? 201 : 200, responseBody.length == 0 ? -1 : responseBody.length);
+            exchange.sendResponseHeaders(isPost ? postStatus : 200, responseBody.length == 0 ? -1 : responseBody.length);
             if (responseBody.length > 0) {
                 exchange.getResponseBody().write(responseBody);
             }
@@ -77,6 +86,10 @@ public final class StubBackend {
         if (server != null) {
             server.stop(0);
         }
+    }
+
+    public int requestCount() {
+        return requestCount.get();
     }
 
     public int port() {
