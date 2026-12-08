@@ -23,6 +23,6 @@
 
 9. **改动聚焦已授权结果；保留必要的安全检查、失败语义和测试**。范围外的整理另记任务；更新既有测试断言前须核实契约或种子数据变化并说明原因。
 10. **Spring Bean 构造与工厂方法纪律**：多构造函数 Spring Bean 必须显式标注 `@Autowired` 指定注入构造；`@Configuration` 类上不依赖实例字段的 `@Bean` 工厂方法优先声明为 `static`，避免与同配置类的构造注入形成循环依赖。
-11. **后端集成测试统一标记 `@Tag("integration")`**。所有使用 `@SpringBootTest` 或 `@Testcontainers` 的后端测试类必须标注 `@Tag("integration")`，确保 `./mvnw test -DexcludedGroups=integration` 在无 Docker 环境下只运行纯单元测试。
+11. **无 Docker 门禁与集成测试标记**。`kuros-backend` 的 `@SpringBootTest` 测试和各模块依赖 Docker 或 Testcontainers 的测试类须标注 `@Tag("integration")`。`kuros-gateway` 使用进程内 `StubBackend` 的无 Docker WebFlux 测试省略该标记，使 `Gateway tests` 作业通过 `./mvnw test -DexcludedGroups=integration` 验证真实 Netty HTTP 路由与限流。
 12. **禁止假绿灯测试**：验证路由、分片或 ID 传递的单测必须 stub 非零/非默认值（防止 Mockito 默认返回 `0`/`false`/`null` 误过）；概率衰减或条件分支测试必须同时覆盖命中与保护两侧路径。
 13. **Orca Worker 交付前自检门禁**：交付前必须在当前分支自跑编译与无容器验证（后端 `./mvnw test-compile && ./mvnw test -DexcludedGroups=integration`，前端 `npm run lint && npx tsc --noEmit && npm run test`），并沿所有调用方核对方法签名与状态流转一致性。

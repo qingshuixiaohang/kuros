@@ -3,6 +3,7 @@ package com.kuros.kurosgateway.discovery;
 import com.alibaba.nacos.api.NacosFactory;
 import com.alibaba.nacos.api.naming.NamingService;
 import com.kuros.kurosgateway.testsupport.StubBackend;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -37,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
 @Testcontainers
+@Tag("integration")
 class GatewayNacosDiscoveryIntegrationTest {
 
     // RANDOM_PORT 下由 Boot 写入的属性，注入 Environment 读取可规避
